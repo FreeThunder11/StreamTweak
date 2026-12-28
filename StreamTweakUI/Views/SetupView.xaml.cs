@@ -60,7 +60,7 @@ namespace StreamTweak.Views
             _micSetupStateHandler = () => DispatcherQueue.TryEnqueue(() =>
             {
                 Clients.SyncVirtualMicSetupState();
-                if (!AppStateService.Instance.IsSettingUpVirtualMic)
+                if (!AppStateService.Instance.IsSettingUpVirtualMic && !AppStateService.Instance.IsTestingMicLoopback)
                     _ = Clients.RefreshMicDevicesAsync(clearTransientMessage: false);
             });
             AppStateService.Instance.VirtualMicSetupStateChanged += _micSetupStateHandler;

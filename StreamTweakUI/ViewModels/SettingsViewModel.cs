@@ -258,6 +258,7 @@ namespace StreamTweak.ViewModels
                 MicShare.TargetDevice = stored;
                 ConfigService.Set("MicTargetDevice", stored);
                 AppStateService.Instance.LastLoopbackTestResult = null;
+                AppStateService.Instance.VirtualMicSetupMessage = null;
                 RefreshMicStatus();
             }
         }
@@ -421,6 +422,20 @@ namespace StreamTweak.ViewModels
             _micDevicesLoaded = true;
 
             var state = AppStateService.Instance;
+            if (state.VirtualMicSetupRebootRequired)
+            {
+                bool rebootSatisfied = state.VirtualMicSetupRebootForVbCable
+                    ? names.Any(WasapiMicBackend.IsVbCableRenderName)
+                    : !string.IsNullOrEmpty(MicShare.ResolveVirtualMicEndpoint(
+                        MicShare.TargetDevice,
+                        names.Select(n => new MicAudioEndpoint(n, n)).ToList())?.Name);
+                if (rebootSatisfied)
+                {
+                    state.VirtualMicSetupRebootRequired = false;
+                    state.VirtualMicSetupRebootForVbCable = false;
+                }
+            }
+
             if (state.VirtualMicSetupPendingVerify && !state.IsSettingUpVirtualMic)
             {
                 state.VirtualMicSetupPendingVerify = false;
@@ -478,6 +493,7 @@ namespace StreamTweak.ViewModels
 
             state.VirtualMicSetupMessage = null;
             state.VirtualMicSetupRebootRequired = false;
+            state.VirtualMicSetupRebootForVbCable = false;
             state.VirtualMicSetupPendingVerify = false;
             state.VirtualMicSetupForceVbCable = forceVbCable;
             if (!forceVbCable)
@@ -527,6 +543,7 @@ namespace StreamTweak.ViewModels
                     state.VirtualMicSetupForceVbCable = false;
                     state.SelectVbCableAfterSetup = false;
                     state.VirtualMicSetupRebootRequired = true;
+                    state.VirtualMicSetupRebootForVbCable = forceVbCable;
                 }
                 else if (exitCode == 0)
                 {
@@ -578,9 +595,7 @@ namespace StreamTweak.ViewModels
 
             state.IsTestingMicLoopback = true;
             state.LastLoopbackTestResult = null;
-            OnPropertyChanged(nameof(IsTestingMicLoopback));
-            OnPropertyChanged(nameof(CanSetupVirtualMic));
-            RefreshMicStatus();
+            state.RaiseVirtualMicSetupStateChanged();
 
             try
             {
@@ -601,20 +616,22 @@ namespace StreamTweak.ViewModels
             finally
             {
                 state.IsTestingMicLoopback = false;
-                OnPropertyChanged(nameof(IsTestingMicLoopback));
-                OnPropertyChanged(nameof(CanSetupVirtualMic));
-                RefreshMicStatus();
+                state.RaiseVirtualMicSetupStateChanged();
             }
         }
 
         public async Task SwitchOrInstallVbCableAsync()
         {
             var state = AppStateService.Instance;
+            if (state.IsSettingUpVirtualMic || state.IsTestingMicLoopback || state.MicShare?.GetStatusSnapshot().Active == true)
+                return;
+
             string? existingCable = _cachedMicRenderNames.FirstOrDefault(WasapiMicBackend.IsVbCableRenderName);
             if (!string.IsNullOrEmpty(existingCable))
             {
                 SelectedMicDevice = existingCable;
                 state.LastLoopbackTestResult = null;
+                state.VirtualMicSetupMessage = null;
                 RefreshMicStatus();
                 return;
             }
@@ -689,7 +706,9 @@ namespace StreamTweak.ViewModels
                 };
                 ShowVbCableActionButton = testRes.Status == LoopbackTestStatus.Silent
                     && !WasapiMicBackend.IsVbCableRenderName(testRes.RenderDeviceName)
-                    && !state.IsSettingUpVirtualMic;
+                    && !s.Active
+                    && !state.IsSettingUpVirtualMic
+                    && !state.IsTestingMicLoopback;
                 VbCableActionButtonText = _cachedMicRenderNames.Any(WasapiMicBackend.IsVbCableRenderName)
                     ? "Switch to VB-CABLE"
                     : "Install VB-CABLE";
@@ -743,7 +762,7 @@ namespace StreamTweak.ViewModels
 
                 HasMicSilenceWarning = s.ClientSilenceWarning;
                 MicSilenceWarningText = s.ClientSilenceWarning
-                    ? $"Клиент шлёт тишину ({s.VoicePacketsRx} пак., peak {s.DecodedPeakAbs}) — проверь микрофон, аппаратный mute и права доступа на {who}."
+                    ? $"Receiving voice packets from {who} ({s.VoicePacketsRx} pkts), but decoded audio is silent (peak {s.DecodedPeakAbs}). Check the microphone, hardware mute, and privacy settings on {who}."
                     : "";
 
                 HasMicHijackWarning = s.DefaultCaptureHijacked;
@@ -770,9 +789,18 @@ namespace StreamTweak.ViewModels
                 return;
             }
 
+            if (state.VirtualMicSetupRebootRequired)
+            {
+                SetShowSetupVirtualMic(false);
+                string rebootDetail = state.VirtualMicSetupRebootForVbCable
+                    ? "VB-CABLE driver installed. Restart Windows to activate CABLE Input/Output."
+                    : "Restart Windows to finish virtual microphone setup.";
+                SetMicPill("Restart required", "#f59e0b", "#1Af59e0b", "#40f59e0b", rebootDetail);
+                return;
+            }
+
             if (!string.IsNullOrEmpty(resolved))
             {
-                state.VirtualMicSetupRebootRequired = false;
                 if (resolved.Contains("Steam Streaming Microphone", StringComparison.OrdinalIgnoreCase)
                     && (_cachedSteamMicConfig == null || _cachedSteamMicConfig.NeedsConfiguration))
                 {
@@ -786,18 +814,18 @@ namespace StreamTweak.ViewModels
                     return;
                 }
 
-                state.VirtualMicSetupMessage = null;
                 SetShowSetupVirtualMic(false);
+                if (!string.IsNullOrEmpty(state.VirtualMicSetupMessage))
+                {
+                    SetMicPill("Setup notice", "#f59e0b", "#1Af59e0b", "#40f59e0b", $"{state.VirtualMicSetupMessage} (active: {resolved})");
+                    return;
+                }
+
                 string target = MicShare.TargetDevice.Trim();
                 string detailReady = !string.IsNullOrEmpty(target) && !resolved.Contains(target, StringComparison.OrdinalIgnoreCase)
                     ? $"Ready: {resolved} (fallback; '{target}' not found) · UDP {s.Port}{diagSuffix}"
                     : $"Ready: {resolved} · UDP {s.Port}{diagSuffix}";
                 SetMicPill("Ready", "#4ade80", "#214ade80", "#594ade80", detailReady);
-            }
-            else if (state.VirtualMicSetupRebootRequired)
-            {
-                SetShowSetupVirtualMic(false);
-                SetMicPill("Restart required", "#f59e0b", "#1Af59e0b", "#40f59e0b", "Restart Windows to finish virtual microphone setup.");
             }
             else
             {

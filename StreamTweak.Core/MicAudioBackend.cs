@@ -512,7 +512,7 @@ namespace StreamTweak
 
         public IReadOnlyList<MicAudioEndpoint> ListCaptureEndpoints() => ListEndpoints(ECapture, DeviceStateActive);
 
-        internal static bool IsKnownVirtualMicEndpointName(string? name)
+        public static bool IsKnownVirtualMicEndpointName(string? name)
         {
             if (string.IsNullOrWhiteSpace(name)) return false;
             return name.Contains("Steam Streaming Microphone", StringComparison.OrdinalIgnoreCase)
@@ -520,7 +520,7 @@ namespace StreamTweak
                 || name.Contains("CABLE Output", StringComparison.OrdinalIgnoreCase);
         }
 
-        internal static bool IsVbCableRenderName(string? name) =>
+        public static bool IsVbCableRenderName(string? name) =>
             !string.IsNullOrWhiteSpace(name) && name.Contains("CABLE Input", StringComparison.OrdinalIgnoreCase);
 
         internal static bool IsVbCableCaptureName(string? name) =>

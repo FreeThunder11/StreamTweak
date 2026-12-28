@@ -435,6 +435,7 @@
                                                       Visibility="{x:Bind Clients.IsTestingMicLoopback, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}"/>
                                         <Button Content="{x:Bind Clients.VbCableActionButtonText, Mode=OneWay}" Style="{StaticResource ST_ButtonGreen}"
                                                 Click="VbCableAction_Click"
+                                                IsEnabled="{x:Bind Clients.ShowVbCableActionButton, Mode=OneWay}"
                                                 Visibility="{x:Bind Clients.ShowVbCableActionButton, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}"/>
                                         <Button Content="Test loopback" Style="{StaticResource ST_ButtonSecondary}"
                                                 Click="TestMicLoopback_Click"
