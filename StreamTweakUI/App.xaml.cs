@@ -61,6 +61,7 @@ namespace StreamTweak
 
         // Encrypted microphone passthrough (UDP 47997). Always created; MicShare.Enabled gates it.
         private readonly MicShare _micShare = new();
+        private Action? _micAuthClientsChangedHandler;
 
         // Watches for the launched game's window so the client can hold its launch curtain up
         // until the game is on screen instead of dropping the user into a reconfiguring desktop.
@@ -229,6 +230,17 @@ namespace StreamTweak
             _bridge.Mic = _micShare;
             bridgeAuth.ApprovalRequested += client =>
                 _dispatcher.TryEnqueue(() => MainWindow?.ShowBridgeApproval(client));
+            _micAuthClientsChangedHandler = () =>
+            {
+                var snap = _micShare.GetStatusSnapshot();
+                if (!snap.Active) return;
+                bool stillApproved = bridgeAuth.GetClients().Any(c =>
+                    string.Equals(c.UniqueId, snap.ClientId, StringComparison.OrdinalIgnoreCase)
+                    && c.Status == "approved");
+                if (!stillApproved)
+                    _micShare.StopSession("client revoked");
+            };
+            bridgeAuth.ClientsChanged += _micAuthClientsChangedHandler;
 
             _bridge.Start();
             _bridge.StatusProvider     = () => { var (mbps, ok) = GetCurrentSpeed(); return ok ? mbps.ToString() : "UNKNOWN"; };
@@ -718,6 +730,8 @@ namespace StreamTweak
                 _bridge.PowerRequested       -= OnBridgePowerRequested;
                 _bridge.SessionDataReceived  -= OnSessionDataReceived;
                 _bridge.UnlockSessionMarked  -= OnBridgeUnlockSessionMarked;
+                if (_bridge.AuthService != null && _micAuthClientsChangedHandler != null)
+                    _bridge.AuthService.ClientsChanged -= _micAuthClientsChangedHandler;
                 _bridge.Dispose();
             }
             catch { }

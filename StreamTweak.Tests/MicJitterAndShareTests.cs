@@ -393,5 +393,152 @@ namespace StreamTweak.Tests
                 MicShare.TargetDevice = prevTarget;
             }
         }
+
+        private sealed class DelayedSinkBackend : IMicAudioBackend
+        {
+            private readonly int _delayMs;
+            public DelayedSinkBackend(int delayMs) => _delayMs = delayMs;
+            public IReadOnlyList<MicAudioEndpoint> ListRenderEndpoints() =>
+                new[] { new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)") };
+            public IReadOnlyList<MicAudioEndpoint> ListCaptureEndpoints() => Array.Empty<MicAudioEndpoint>();
+            public IDisposable? OpenRenderSink(MicAudioEndpoint endpoint, Func<Span<short>, bool> fillPcmFrame, Action<string> onFault)
+            {
+                Thread.Sleep(_delayMs);
+                return new NoopSink();
+            }
+            public DefaultCaptureSnapshot? SwitchDefaultCaptureTo(string captureDeviceId) => null;
+            public void RestoreDefaultCapture(DefaultCaptureSnapshot snapshot) { }
+            private sealed class NoopSink : IDisposable { public void Dispose() { } }
+        }
+
+        [Fact]
+        public void JitterBuffer_ShortBurstBeforeKeepalive_PlaysTailWithoutCorruptingNextUtterance()
+        {
+            var jb = new MicJitterBuffer(40); // TargetFrames = 2
+            jb.Push(100, false, new byte[] { 100 });
+            jb.Push(101, true, ReadOnlySpan<byte>.Empty);
+
+            jb.PopFrame(out MicJitterAction tail, out byte[]? tailPayload);
+            Assert.Equal(MicJitterAction.DecodeVoice, tail);
+            Assert.Equal(new byte[] { 100 }, tailPayload);
+
+            jb.PopFrame(out MicJitterAction mute, out _);
+            Assert.Equal(MicJitterAction.Silence, mute);
+            Assert.Equal(0, jb.PlcFrames);
+
+            // Next utterance after silence starts cleanly at seq 600.
+            jb.Push(600, false, new byte[] { 1 });
+            jb.Push(601, false, new byte[] { 2 });
+            jb.PopFrame(out MicJitterAction next1, out byte[]? nextPayload1);
+            Assert.Equal(MicJitterAction.DecodeVoice, next1);
+            Assert.Equal(new byte[] { 1 }, nextPayload1);
+
+            // Stale single prebuffered frame is flushed when a far-ahead frame arrives without keepalive.
+            var jb2 = new MicJitterBuffer(40);
+            jb2.Push(10, false, new byte[] { 10 });
+            jb2.Push(50, false, new byte[] { 50 });
+            jb2.Push(51, false, new byte[] { 51 });
+            jb2.PopFrame(out MicJitterAction fresh, out byte[]? freshPayload);
+            Assert.Equal(MicJitterAction.DecodeVoice, fresh);
+            Assert.Equal(new byte[] { 50 }, freshPayload);
+            Assert.Equal(1, jb2.PacketsDropped);
+        }
+
+        [Fact]
+        public async Task MicShare_ConcurrentHandleStart_ReturnsBusyNotUdpBindFailed()
+        {
+            bool prevEnabled = MicShare.Enabled;
+            bool prevAuto = MicShare.AutoSwitchDefaultMic;
+            string prevTarget = MicShare.TargetDevice;
+
+            try
+            {
+                MicShare.Enabled = true;
+                MicShare.AutoSwitchDefaultMic = false;
+                MicShare.TargetDevice = "";
+
+                int freePort;
+                using (var probe = new UdpClient(new IPEndPoint(IPAddress.Any, 0)))
+                    freePort = ((IPEndPoint)probe.Client.LocalEndPoint!).Port;
+
+                using var mic = new MicShare(new DelayedSinkBackend(50), freePort, idleTimeoutMs: 10_000)
+                {
+                    IsStreamActiveProvider = () => true,
+                };
+
+                Task<string> t1 = Task.Run(() => mic.HandleStart("client-a", k => Convert.ToBase64String(k)));
+                Task<string> t2 = Task.Run(() => mic.HandleStart("client-b", k => Convert.ToBase64String(k)));
+                string[] results = await Task.WhenAll(t1, t2);
+
+                Assert.Single(results, r => r.Contains("\"ok\":true"));
+                Assert.Single(results, r => r.Contains("\"err\":\"busy\""));
+                Assert.DoesNotContain(results, r => r.Contains("udp_bind_failed"));
+            }
+            finally
+            {
+                MicShare.Enabled = prevEnabled;
+                MicShare.AutoSwitchDefaultMic = prevAuto;
+                MicShare.TargetDevice = prevTarget;
+            }
+        }
+
+        [Fact]
+        public async Task MicShare_StreamBecomesInactive_StopsEvenWithKeepalives()
+        {
+            bool prevEnabled = MicShare.Enabled;
+            bool prevAuto = MicShare.AutoSwitchDefaultMic;
+            string prevTarget = MicShare.TargetDevice;
+
+            try
+            {
+                MicShare.Enabled = true;
+                MicShare.AutoSwitchDefaultMic = true;
+                MicShare.TargetDevice = "";
+
+                var backend = new FakeMicAudioBackend
+                {
+                    RenderEndpoints = { new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)") },
+                    CaptureEndpoints = { new MicAudioEndpoint("c-steam", "Microphone (Steam Streaming Microphone)") },
+                };
+
+                bool streamActive = true;
+                using var mic = new MicShare(backend, udpPort: 0, idleTimeoutMs: 10_000, streamGoneGraceMs: 250)
+                {
+                    IsStreamActiveProvider = () => streamActive,
+                };
+
+                byte[]? key = null;
+                string startJson = mic.HandleStart("client-a", k =>
+                {
+                    key = (byte[])k.Clone();
+                    return Convert.ToBase64String(k);
+                });
+                using var doc = JsonDocument.Parse(startJson);
+                int port = doc.RootElement.GetProperty("port").GetInt32();
+                byte[] sid = Convert.FromHexString(doc.RootElement.GetProperty("sid").GetString()!);
+                Assert.Equal("c-steam", backend.CurrentDefaultCaptureId);
+
+                streamActive = false;
+                byte[] wire = new byte[MicCrypto.MaxPacketSize];
+                using var sender = new UdpClient();
+                var deadline = DateTime.UtcNow.AddSeconds(3);
+                uint seq = 1;
+                while (DateTime.UtcNow < deadline && mic.GetStatusSnapshot().Active)
+                {
+                    int len = MicCrypto.Seal(key!, sid, seq++, MicCrypto.FlagKeepalive, ReadOnlySpan<byte>.Empty, wire);
+                    await sender.SendAsync(wire.AsMemory(0, len), new IPEndPoint(IPAddress.Loopback, port));
+                    await Task.Delay(60);
+                }
+
+                Assert.False(mic.GetStatusSnapshot().Active);
+                Assert.Equal("c-headset", backend.CurrentDefaultCaptureId);
+            }
+            finally
+            {
+                MicShare.Enabled = prevEnabled;
+                MicShare.AutoSwitchDefaultMic = prevAuto;
+                MicShare.TargetDevice = prevTarget;
+            }
+        }
     }
 }

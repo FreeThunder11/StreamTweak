@@ -281,6 +281,8 @@ namespace StreamTweak
                     }
                     else if (e.Event == LogParser.StreamingEvent.StreamStopped)
                     {
+                        _micShare.StopSession("stream stopped");
+
                         // The other half of a suppressed session. Without this the stop would
                         // still run the spatial-audio teardown for a session that, as far as
                         // everything else here is concerned, never happened.

@@ -60,7 +60,27 @@ namespace StreamTweak
             {
                 if (!_started)
                 {
-                    if (isKeepalive) return true;
+                    if (isKeepalive)
+                    {
+                        if (_queue.Count > 0)
+                        {
+                            // Flush a short prebuffered tail so it cannot linger into the next utterance.
+                            _queue[seq] = new Entry(true, null);
+                            _nextSeq = FirstKey();
+                            _started = true;
+                            _consecutivePlc = 0;
+                        }
+                        return true;
+                    }
+                    if (_queue.Count > 0)
+                    {
+                        uint first = FirstKey();
+                        if (seq < first || seq - first > (uint)_maxBufferedFrames)
+                        {
+                            Interlocked.Add(ref _packetsDropped, _queue.Count);
+                            _queue.Clear();
+                        }
+                    }
                     _queue[seq] = new Entry(false, copy);
                     TrimOverflow();
                     if (_queue.Count >= TargetFrames)
@@ -172,17 +192,6 @@ namespace StreamTweak
             }
         }
 
-        public void Reset()
-        {
-            lock (_lock)
-            {
-                _queue.Clear();
-                _started = false;
-                _nextSeq = 0;
-                _consecutivePlc = 0;
-            }
-        }
-
         private void TrimOverflow()
         {
             while (_queue.Count > _maxBufferedFrames)
@@ -255,6 +264,7 @@ namespace StreamTweak
             public DefaultCaptureSnapshot? SavedDefaultCapture;
             public MicReplayWindow Replay;
             public long LastPacketMs;
+            public long InactiveStreamSinceMs;
             public long PacketsRx;
             public long PacketsDropped;
             public long DecodeDropped;
@@ -265,9 +275,13 @@ namespace StreamTweak
         private readonly IMicAudioBackend _backend;
         private readonly int _udpPort;
         private readonly int _idleTimeoutMs;
+        private readonly int _streamGoneGraceMs;
         private readonly object _lock = new();
+        // Serializes HandleStart without blocking HandleEnd/StopSession/GetStatusSnapshot on _lock.
+        private readonly object _startLock = new();
         private readonly Timer _sweepTimer;
         private ActiveSession? _active;
+        private int _sweepRunning;
         private bool _disposed;
 
         /// <summary>Fail-closed active-stream check wired in App.xaml.cs.</summary>
@@ -276,14 +290,19 @@ namespace StreamTweak
         /// <summary>Raised when a microphone session starts or stops.</summary>
         public event Action? StateChanged;
 
-        public MicShare() : this(new WasapiMicBackend(), DefaultPort, DefaultIdleTimeoutMs) { }
+        public MicShare() : this(new WasapiMicBackend(), DefaultPort, DefaultIdleTimeoutMs, 3_000) { }
 
         internal MicShare(IMicAudioBackend backend, int udpPort, int idleTimeoutMs)
+            : this(backend, udpPort, idleTimeoutMs, Math.Min(3_000, idleTimeoutMs)) { }
+
+        internal MicShare(IMicAudioBackend backend, int udpPort, int idleTimeoutMs, int streamGoneGraceMs)
         {
             _backend = backend;
             _udpPort = udpPort;
             _idleTimeoutMs = idleTimeoutMs;
-            _sweepTimer = new Timer(_ => SweepIdle(), null, 1_000, Math.Min(1_000, Math.Max(50, idleTimeoutMs / 2)));
+            _streamGoneGraceMs = Math.Max(50, streamGoneGraceMs);
+            int sweepPeriodMs = Math.Min(1_000, Math.Max(50, Math.Min(idleTimeoutMs, _streamGoneGraceMs) / 2));
+            _sweepTimer = new Timer(_ => SweepIdle(), null, sweepPeriodMs, sweepPeriodMs);
             AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
         }
 
@@ -315,9 +334,6 @@ namespace StreamTweak
         public IReadOnlyList<string> ListRenderDeviceNames()
             => _backend.ListRenderEndpoints().Select(e => e.Name).ToList();
 
-        public string? DetectTargetVirtualMicName()
-            => ResolveVirtualMicEndpoint(TargetDevice, _backend.ListRenderEndpoints())?.Name;
-
         public MicStatusSnapshot GetStatusSnapshot()
         {
             ActiveSession? s;
@@ -342,30 +358,52 @@ namespace StreamTweak
 
         public string HandleStart(string clientId, Func<byte[], string?> wrapForClient)
         {
-            if (_disposed || !Enabled) return ErrorJson("disabled");
-            if (IsStreamActiveProvider == null || !IsStreamActiveProvider()) return ErrorJson("no_stream");
+            bool notifyReplaced = false;
+            bool notifyStarted = false;
+            string reply;
 
-            ActiveSession? existingToReplace = null;
-            lock (_lock)
+            lock (_startLock)
             {
-                if (_active != null)
+                if (_disposed || !Enabled) return ErrorJson("disabled");
+                if (IsStreamActiveProvider == null || !IsStreamActiveProvider()) return ErrorJson("no_stream");
+
+                ActiveSession? existingToReplace = null;
+                lock (_lock)
                 {
-                    if (!string.Equals(_active.ClientId, clientId, StringComparison.OrdinalIgnoreCase))
-                        return ErrorJson("busy");
-                    existingToReplace = _active;
-                    _active = null;
+                    if (_active != null)
+                    {
+                        if (!string.Equals(_active.ClientId, clientId, StringComparison.OrdinalIgnoreCase))
+                            return ErrorJson("busy");
+                        existingToReplace = _active;
+                        _active = null;
+                    }
+                }
+
+                if (existingToReplace != null)
+                {
+                    TearDown(existingToReplace, "restarted by same client");
+                    notifyReplaced = true;
+                }
+
+                MicAudioEndpoint? endpoint = ResolveVirtualMicEndpoint(TargetDevice, _backend.ListRenderEndpoints());
+                if (endpoint == null)
+                {
+                    reply = ErrorJson("no_virtual_mic");
+                }
+                else
+                {
+                    reply = StartSessionLocked(clientId, endpoint.Value, wrapForClient, out notifyStarted);
                 }
             }
 
-            if (existingToReplace != null)
-            {
-                TearDown(existingToReplace, "restarted by same client");
-                StateChanged?.Invoke();
-            }
+            if (notifyReplaced) StateChanged?.Invoke();
+            if (notifyStarted) StateChanged?.Invoke();
+            return reply;
+        }
 
-            MicAudioEndpoint? endpoint = ResolveVirtualMicEndpoint(TargetDevice, _backend.ListRenderEndpoints());
-            if (endpoint == null) return ErrorJson("no_virtual_mic");
-
+        private string StartSessionLocked(string clientId, MicAudioEndpoint endpoint, Func<byte[], string?> wrapForClient, out bool started)
+        {
+            started = false;
             byte[] key = RandomNumberGenerator.GetBytes(MicCrypto.KeySize);
             byte[] sid = RandomNumberGenerator.GetBytes(MicCrypto.SessionIdSize);
             string? wrappedKey = wrapForClient(key);
@@ -409,7 +447,7 @@ namespace StreamTweak
                 session = new ActiveSession
                 {
                     ClientId = clientId,
-                    DeviceName = endpoint.Value.Name,
+                    DeviceName = endpoint.Name,
                     Port = boundPort,
                     Key = key,
                     Sid = sid,
@@ -423,7 +461,7 @@ namespace StreamTweak
 
                 var created = session;
                 IDisposable? sink = _backend.OpenRenderSink(
-                    endpoint.Value,
+                    endpoint,
                     pcmOut => FillPcmFrame(created, pcmOut),
                     reason => StopIfSame(created, reason));
 
@@ -458,7 +496,7 @@ namespace StreamTweak
                 if (AutoSwitchDefaultMic)
                 {
                     var capture = WasapiMicBackend.FindPairedCaptureEndpoint(
-                        endpoint.Value.Name, _backend.ListCaptureEndpoints());
+                        endpoint.Name, _backend.ListCaptureEndpoints());
                     if (capture != null)
                     {
                         var snapshot = _backend.SwitchDefaultCaptureTo(capture.Value.Id);
@@ -477,8 +515,8 @@ namespace StreamTweak
                     }
                 }
 
-                DebugLogger.Log($"MicShare: started for {clientId} on UDP {boundPort} -> '{endpoint.Value.Name}'");
-                StateChanged?.Invoke();
+                DebugLogger.Log($"MicShare: started for {clientId} on UDP {boundPort} -> '{endpoint.Name}'");
+                started = true;
 
                 return JsonSerializer.Serialize(new
                 {
@@ -491,7 +529,7 @@ namespace StreamTweak
                     rate = SampleRate,
                     channels = Channels,
                     frameMs = FrameMs,
-                    device = endpoint.Value.Name,
+                    device = endpoint.Name,
                 });
             }
             catch (Exception ex)
@@ -662,19 +700,42 @@ namespace StreamTweak
 
         private void SweepIdle()
         {
-            ActiveSession? stale = null;
-            long now = Environment.TickCount64;
-            lock (_lock)
+            if (Interlocked.Exchange(ref _sweepRunning, 1) != 0) return;
+            try
             {
-                if (_active != null && now - Volatile.Read(ref _active.LastPacketMs) > _idleTimeoutMs)
+                ActiveSession? current;
+                lock (_lock) current = _active;
+                if (current == null) return;
+
+                long now = Environment.TickCount64;
+                if (now - Volatile.Read(ref current.LastPacketMs) > _idleTimeoutMs)
                 {
-                    stale = _active;
-                    _active = null;
+                    StopIfSame(current, $"idle timeout ({_idleTimeoutMs / 1000} s)");
+                    return;
                 }
+
+                var probe = IsStreamActiveProvider;
+                if (probe == null) return;
+
+                bool streamLive = true;
+                try { streamLive = probe(); } catch { streamLive = true; }
+
+                if (streamLive)
+                {
+                    Volatile.Write(ref current.InactiveStreamSinceMs, 0);
+                    return;
+                }
+
+                long since = Volatile.Read(ref current.InactiveStreamSinceMs);
+                if (since == 0)
+                    Volatile.Write(ref current.InactiveStreamSinceMs, now);
+                else if (now - since >= _streamGoneGraceMs)
+                    StopIfSame(current, "stream inactive");
             }
-            if (stale == null) return;
-            TearDown(stale, $"idle timeout ({_idleTimeoutMs / 1000} s)");
-            StateChanged?.Invoke();
+            finally
+            {
+                Volatile.Write(ref _sweepRunning, 0);
+            }
         }
 
         private void TearDown(ActiveSession session, string reason)

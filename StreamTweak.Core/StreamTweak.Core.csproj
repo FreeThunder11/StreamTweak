@@ -20,7 +20,7 @@
     <PackageReference Include="Microsoft.Management.Infrastructure" Version="3.0.0" />
     <!-- PDH PerformanceCounter per HostMetricsCollector -->
     <PackageReference Include="System.Diagnostics.PerformanceCounter" Version="10.0.14" />
-    <!-- Pure managed C# Opus decoder for microphone passthrough (no native DLLs). -->
+    <!-- shortcut: Concentus 2.2.2 is pure managed C# (no native DLLs) as requested for prototype testing, but Concentus.dll on NuGet lacks an Authenticode signature; before an upstream SignPath release, resolve in RFC #68 (compile Concentus decoder sources into StreamTweak.Core.dll or switch decoders). -->
     <PackageReference Include="Concentus" Version="2.2.2" />
     <!-- No SQLite package since 9.2.4: the GOG reader uses Windows' own winsqlite3.dll
          (WinSqlite.cs). Microsoft.Data.Sqlite brought SQLitePCLRaw and e_sqlite3.dll, four

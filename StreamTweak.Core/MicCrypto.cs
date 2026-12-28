@@ -46,12 +46,6 @@ namespace StreamTweak
                     _bitmap |= 1UL << (int)diff;
             }
         }
-
-        public void Reset()
-        {
-            _maxSeq = 0;
-            _bitmap = 0;
-        }
     }
 
     /// <summary>

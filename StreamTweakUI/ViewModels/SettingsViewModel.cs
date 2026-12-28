@@ -325,48 +325,41 @@ namespace StreamTweak.ViewModels
             RefreshMicStatus();
         }
 
+        private void SetMicPill(string text, string colorHex, string bgHex, string borderHex, string detail)
+        {
+            MicStatusPillText = text;
+            MicStatusPillColorHex = colorHex;
+            MicStatusPillBgHex = bgHex;
+            MicStatusPillBorderHex = borderHex;
+            MicStatusDetailText = detail;
+        }
+
         public void RefreshMicStatus()
         {
             var mic = AppStateService.Instance.MicShare;
             if (mic == null)
             {
-                MicStatusPillText = "Unavailable";
-                MicStatusPillColorHex = "#9E9E9E";
-                MicStatusPillBgHex = "#1A9E9E9E";
-                MicStatusPillBorderHex = "#409E9E9E";
-                MicStatusDetailText = "Microphone passthrough service is not running.";
+                SetMicPill("Unavailable", "#9E9E9E", "#1A9E9E9E", "#409E9E9E", "Microphone passthrough service is not running.");
                 return;
             }
 
             var s = mic.GetStatusSnapshot();
             if (!s.Enabled)
             {
-                MicStatusPillText = "Disabled";
-                MicStatusPillColorHex = "#9E9E9E";
-                MicStatusPillBgHex = "#1A9E9E9E";
-                MicStatusPillBorderHex = "#409E9E9E";
-                MicStatusDetailText = "Disabled. Approved clients cannot stream microphone audio to this host.";
+                SetMicPill("Disabled", "#9E9E9E", "#1A9E9E9E", "#409E9E9E", "Disabled. Approved clients cannot stream microphone audio to this host.");
                 return;
             }
 
             if (s.Active)
             {
                 string who = StripStreamLightPrefix(AppStateService.Instance.BridgeAuth?.GetClientName(s.ClientId) ?? s.ClientId);
-                MicStatusPillText = "Active";
-                MicStatusPillColorHex = "#4ade80";
-                MicStatusPillBgHex = "#214ade80";
-                MicStatusPillBorderHex = "#594ade80";
-                MicStatusDetailText = $"Streaming from {who} → {s.DeviceName} · {s.PacketsRx} pkts (dropped {s.PacketsDropped}, PLC {s.PlcFrames})";
+                SetMicPill("Active", "#4ade80", "#214ade80", "#594ade80", $"Streaming from {who} → {s.DeviceName} · {s.PacketsRx} pkts (dropped {s.PacketsDropped}, PLC {s.PlcFrames})");
                 return;
             }
 
             if (!_micDevicesLoaded)
             {
-                MicStatusPillText = "Checking…";
-                MicStatusPillColorHex = "#9E9E9E";
-                MicStatusPillBgHex = "#1A9E9E9E";
-                MicStatusPillBorderHex = "#409E9E9E";
-                MicStatusDetailText = "Checking virtual microphone devices…";
+                SetMicPill("Checking…", "#9E9E9E", "#1A9E9E9E", "#409E9E9E", "Checking virtual microphone devices…");
                 return;
             }
 
@@ -374,22 +367,15 @@ namespace StreamTweak.ViewModels
             string? resolved = MicShare.ResolveVirtualMicEndpoint(MicShare.TargetDevice, endpoints)?.Name;
             if (!string.IsNullOrEmpty(resolved))
             {
-                MicStatusPillText = "Ready";
-                MicStatusPillColorHex = "#4ade80";
-                MicStatusPillBgHex = "#214ade80";
-                MicStatusPillBorderHex = "#594ade80";
                 string target = MicShare.TargetDevice.Trim();
-                MicStatusDetailText = !string.IsNullOrEmpty(target) && !resolved.Contains(target, StringComparison.OrdinalIgnoreCase)
+                string detail = !string.IsNullOrEmpty(target) && !resolved.Contains(target, StringComparison.OrdinalIgnoreCase)
                     ? $"Ready: {resolved} (fallback; '{target}' not found) · UDP {s.Port}"
                     : $"Ready: {resolved} · UDP {s.Port}";
+                SetMicPill("Ready", "#4ade80", "#214ade80", "#594ade80", detail);
             }
             else
             {
-                MicStatusPillText = "No virtual mic";
-                MicStatusPillColorHex = "#f59e0b";
-                MicStatusPillBgHex = "#1Af59e0b";
-                MicStatusPillBorderHex = "#40f59e0b";
-                MicStatusDetailText = "No virtual microphone found. Install Steam Streaming Microphone or VB-Cable.";
+                SetMicPill("No virtual mic", "#f59e0b", "#1Af59e0b", "#40f59e0b", "No virtual microphone found. Install Steam Streaming Microphone or VB-Cable.");
             }
         }
 

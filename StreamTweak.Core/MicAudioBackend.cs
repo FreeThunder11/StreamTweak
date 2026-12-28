@@ -362,13 +362,33 @@ namespace StreamTweak
                     Marshal.StructureToPtr(fmt, fmtPtr, fDeleteOld: false);
 
                     bool eventDriven = true;
-                    uint flags = AudClntStreamFlagsEventCallback | AudClntStreamFlagsAutoConvertPcm | AudClntStreamFlagsSrcDefaultQuality;
-                    hr = audioClient.Initialize(AudClntShareModeShared, flags, RenderBufferDurationHns, 0, fmtPtr, IntPtr.Zero);
+                    uint eventFlags = AudClntStreamFlagsEventCallback | AudClntStreamFlagsAutoConvertPcm | AudClntStreamFlagsSrcDefaultQuality;
+                    hr = audioClient.Initialize(AudClntShareModeShared, eventFlags, RenderBufferDurationHns, 0, fmtPtr, IntPtr.Zero);
+                    if (hr >= 0)
+                    {
+                        bufferReady = new AutoResetEvent(false);
+                        hr = audioClient.SetEventHandle(bufferReady.SafeWaitHandle.DangerousGetHandle());
+                    }
+
                     if (hr < 0)
                     {
                         eventDriven = false;
-                        flags = AudClntStreamFlagsAutoConvertPcm | AudClntStreamFlagsSrcDefaultQuality;
-                        hr = audioClient.Initialize(AudClntShareModeShared, flags, RenderBufferDurationHns, 0, fmtPtr, IntPtr.Zero);
+                        bufferReady?.Dispose();
+                        bufferReady = null;
+
+                        // Never call Initialize twice on one IAudioClient instance per WASAPI contract.
+                        ReleaseCom(audioClient);
+                        ReleaseCom(clientObj);
+                        audioClient = null;
+                        clientObj = null;
+
+                        hr = device.Activate(ref iidClient, ClsCtxAll, IntPtr.Zero, out clientObj);
+                        if (hr < 0 || clientObj is not IAudioClient retryClient)
+                            throw new COMException("Re-activate IAudioClient failed", hr);
+                        audioClient = retryClient;
+
+                        uint pollFlags = AudClntStreamFlagsAutoConvertPcm | AudClntStreamFlagsSrcDefaultQuality;
+                        hr = audioClient.Initialize(AudClntShareModeShared, pollFlags, RenderBufferDurationHns, 0, fmtPtr, IntPtr.Zero);
                         if (hr < 0)
                             throw new COMException("IAudioClient.Initialize failed", hr);
                     }
@@ -376,38 +396,6 @@ namespace StreamTweak
                     hr = audioClient.GetBufferSize(out uint bufferFrames);
                     if (hr < 0 || bufferFrames == 0)
                         throw new COMException("GetBufferSize failed", hr);
-
-                    if (eventDriven)
-                    {
-                        bufferReady = new AutoResetEvent(false);
-                        hr = audioClient.SetEventHandle(bufferReady.SafeWaitHandle.DangerousGetHandle());
-                        if (hr < 0)
-                        {
-                            eventDriven = false;
-                            bufferReady.Dispose();
-                            bufferReady = null;
-
-                            // Re-activate a clean IAudioClient without EVENTCALLBACK per WASAPI contract.
-                            ReleaseCom(audioClient);
-                            ReleaseCom(clientObj);
-                            audioClient = null;
-                            clientObj = null;
-
-                            hr = device.Activate(ref iidClient, ClsCtxAll, IntPtr.Zero, out clientObj);
-                            if (hr < 0 || clientObj is not IAudioClient retryClient)
-                                throw new COMException("Re-activate IAudioClient failed", hr);
-                            audioClient = retryClient;
-
-                            flags = AudClntStreamFlagsAutoConvertPcm | AudClntStreamFlagsSrcDefaultQuality;
-                            hr = audioClient.Initialize(AudClntShareModeShared, flags, RenderBufferDurationHns, 0, fmtPtr, IntPtr.Zero);
-                            if (hr < 0)
-                                throw new COMException("Polling IAudioClient.Initialize failed", hr);
-
-                            hr = audioClient.GetBufferSize(out bufferFrames);
-                            if (hr < 0 || bufferFrames == 0)
-                                throw new COMException("Polling GetBufferSize failed", hr);
-                        }
-                    }
 
                     Guid iidRender = IidIAudioRenderClient;
                     hr = audioClient.GetService(ref iidRender, out renderObj);
@@ -483,16 +471,8 @@ namespace StreamTweak
                             }
 
                             int chunk = Math.Min((int)available - written, pcmRemaining);
-                            if (pcmActive)
-                            {
-                                Marshal.Copy(pcmBuf, pcmOffset, dataPtr + (written * 2), chunk);
-                                anyNonSilent = true;
-                            }
-                            else
-                            {
-                                // Zero slice in case another chunk in this buffer carries audio.
-                                Marshal.Copy(pcmBuf, pcmOffset, dataPtr + (written * 2), chunk);
-                            }
+                            Marshal.Copy(pcmBuf, pcmOffset, dataPtr + (written * 2), chunk);
+                            anyNonSilent |= pcmActive;
                             pcmOffset += chunk;
                             pcmRemaining -= chunk;
                             written += chunk;
