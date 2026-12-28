@@ -50,14 +50,44 @@ namespace StreamTweak.Tests
                 return rendersToEnable.Count + capturesToEnable.Count;
             }
 
-            public IDisposable? OpenRenderSink(MicAudioEndpoint endpoint, Func<Span<short>, bool> fillPcmFrame, Action<string> onFault)
+            public bool FailOpenRenderSink { get; set; }
+            public string? FailOpenRenderSinkError { get; set; }
+            public string? SyncEarlyFaultReason { get; set; }
+
+            public IDisposable? OpenRenderSink(MicAudioEndpoint endpoint, Func<Span<short>, bool> fillPcmFrame, Action<string> onFault, out string? error)
             {
+                if (FailOpenRenderSink)
+                {
+                    error = FailOpenRenderSinkError;
+                    return null;
+                }
+                error = null;
                 ActiveFillCallback = fillPcmFrame;
+                if (SyncEarlyFaultReason != null)
+                    onFault(SyncEarlyFaultReason);
                 return new FakeSink(() =>
                 {
                     SinkDisposeCount++;
                     ActiveFillCallback = null;
                 });
+            }
+
+            public SteamMicConfigState? InspectSteamStreamingMicrophone() => null;
+            public bool TrySetEndpointDeviceFormat(string deviceId, int channels, int sampleRate, int bitsPerSample, uint channelMask, out string error)
+            {
+                error = "";
+                return false;
+            }
+            public bool TryDisableExclusiveMode(string deviceId, out string error)
+            {
+                error = "";
+                return false;
+            }
+            public bool TrySetCaptureGainDb(string captureDeviceId, float targetDb, out float? previousDb, out string error)
+            {
+                previousDb = null;
+                error = "";
+                return false;
             }
 
             public DefaultCaptureSnapshot? SwitchDefaultCaptureTo(string captureDeviceId)
@@ -425,10 +455,28 @@ namespace StreamTweak.Tests
                 new[] { new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)") };
             public IReadOnlyList<MicAudioEndpoint> ListCaptureEndpoints() => Array.Empty<MicAudioEndpoint>();
             public int TryEnableDisabledVirtualMic() => 0;
-            public IDisposable? OpenRenderSink(MicAudioEndpoint endpoint, Func<Span<short>, bool> fillPcmFrame, Action<string> onFault)
+            public IDisposable? OpenRenderSink(MicAudioEndpoint endpoint, Func<Span<short>, bool> fillPcmFrame, Action<string> onFault, out string? error)
             {
+                error = null;
                 Thread.Sleep(_delayMs);
                 return new NoopSink();
+            }
+            public SteamMicConfigState? InspectSteamStreamingMicrophone() => null;
+            public bool TrySetEndpointDeviceFormat(string deviceId, int channels, int sampleRate, int bitsPerSample, uint channelMask, out string error)
+            {
+                error = "";
+                return false;
+            }
+            public bool TryDisableExclusiveMode(string deviceId, out string error)
+            {
+                error = "";
+                return false;
+            }
+            public bool TrySetCaptureGainDb(string captureDeviceId, float targetDb, out float? previousDb, out string error)
+            {
+                previousDb = null;
+                error = "";
+                return false;
             }
             public DefaultCaptureSnapshot? SwitchDefaultCaptureTo(string captureDeviceId) => null;
             public void RestoreDefaultCapture(DefaultCaptureSnapshot snapshot) { }
@@ -647,6 +695,189 @@ namespace StreamTweak.Tests
                 Assert.Equal(1, backend.TryEnableCalls);
                 Assert.Equal("c-cable", backend.CurrentDefaultCaptureId);
                 Assert.Empty(backend.DisabledCaptureEndpoints);
+            }
+            finally
+            {
+                MicShare.Enabled = prevEnabled;
+                MicShare.AutoSwitchDefaultMic = prevAuto;
+                MicShare.TargetDevice = prevTarget;
+            }
+        }
+
+        [Fact]
+        public void MicShare_Diagnostics_RecordDeclinedSinkFailureActiveAndStopped()
+        {
+            bool prevEnabled = MicShare.Enabled;
+            bool prevAuto = MicShare.AutoSwitchDefaultMic;
+            string prevTarget = MicShare.TargetDevice;
+
+            try
+            {
+                MicShare.Enabled = false;
+                MicShare.AutoSwitchDefaultMic = true;
+                MicShare.TargetDevice = "";
+
+                var backend = new FakeMicAudioBackend();
+                bool streamActive = false;
+                using var mic = new MicShare(backend, udpPort: 0, idleTimeoutMs: 5_000)
+                {
+                    IsStreamActiveProvider = () => streamActive,
+                };
+
+                int stateChanges = 0;
+                mic.StateChanged += () => stateChanges++;
+
+                Assert.Equal("No MICSTART received yet", mic.GetStatusSnapshot().LastEvent);
+                Assert.Equal("", mic.GetStatusSnapshot().LastError);
+
+                // disabled
+                Assert.Contains("\"err\":\"disabled\"", mic.HandleStart("client-a", k => Convert.ToBase64String(k)));
+                Assert.Equal("Declined: disabled", mic.GetStatusSnapshot().LastEvent);
+                Assert.Equal("disabled", mic.GetStatusSnapshot().LastError);
+                Assert.Equal(1, stateChanges);
+
+                // no_stream
+                MicShare.Enabled = true;
+                Assert.Contains("\"err\":\"no_stream\"", mic.HandleStart("client-a", k => Convert.ToBase64String(k)));
+                Assert.Equal("Declined: no_stream", mic.GetStatusSnapshot().LastEvent);
+                Assert.Equal("no_stream", mic.GetStatusSnapshot().LastError);
+                Assert.Equal(2, stateChanges);
+
+                // sink_init_failed (must NOT be overwritten by TearDown)
+                streamActive = true;
+                backend.RenderEndpoints.Add(new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)"));
+                backend.CaptureEndpoints.Add(new MicAudioEndpoint("c-steam", "Microphone (Steam Streaming Microphone)"));
+                backend.FailOpenRenderSink = true;
+                backend.FailOpenRenderSinkError = "0x88890008";
+
+                Assert.Contains("\"err\":\"no_virtual_mic\"", mic.HandleStart("client-a", k => Convert.ToBase64String(k)));
+                Assert.Equal("Declined: audio sink init failed (0x88890008)", mic.GetStatusSnapshot().LastEvent);
+                Assert.Contains("sink_init_failed", mic.GetStatusSnapshot().LastError);
+                Assert.Contains("0x88890008", mic.GetStatusSnapshot().LastError);
+                Assert.Equal(3, stateChanges);
+
+                // Active with switched default mic
+                backend.FailOpenRenderSink = false;
+                Assert.Contains("\"ok\":true", mic.HandleStart("client-a", k => Convert.ToBase64String(k)));
+                Assert.Equal("Active: switched default mic", mic.GetStatusSnapshot().LastEvent);
+                Assert.Equal("", mic.GetStatusSnapshot().LastError);
+
+                using var statusDoc = JsonDocument.Parse(mic.HandleStatus());
+                Assert.Equal("Active: switched default mic", statusDoc.RootElement.GetProperty("lastEvent").GetString());
+                Assert.Equal("", statusDoc.RootElement.GetProperty("lastError").GetString());
+
+                // Stopped by MICEND
+                Assert.Contains("\"ok\":true", mic.HandleEnd("client-a"));
+                Assert.Equal("Stopped: MICEND", mic.GetStatusSnapshot().LastEvent);
+                Assert.Equal("", mic.GetStatusSnapshot().LastError);
+            }
+            finally
+            {
+                MicShare.Enabled = prevEnabled;
+                MicShare.AutoSwitchDefaultMic = prevAuto;
+                MicShare.TargetDevice = prevTarget;
+            }
+        }
+
+        [Fact]
+        public void LogParser_PickStreamingServerExecutable_PrefersSunshineOverUninstallerForVibepollo()
+        {
+            string[] vibepolloFiles =
+            {
+                @"C:\Program Files\Vibepollo\uninstall.exe",
+                @"C:\Program Files\Vibepollo\audio-info.exe",
+                @"C:\Program Files\Vibepollo\sunshine.exe",
+            };
+            Assert.Equal(@"C:\Program Files\Vibepollo\sunshine.exe",
+                LogParser.PickStreamingServerExecutable("Vibepollo", vibepolloFiles));
+
+            string[] onlyUninstaller = { @"C:\Program Files\Vibepollo\unins000.exe" };
+            Assert.Null(LogParser.PickStreamingServerExecutable("Vibepollo", onlyUninstaller));
+
+            string[] customBinary =
+            {
+                @"C:\Program Files\Vibepollo\uninstall.exe",
+                @"C:\Program Files\Vibepollo\vibepollo.exe",
+            };
+            Assert.Equal(@"C:\Program Files\Vibepollo\vibepollo.exe",
+                LogParser.PickStreamingServerExecutable("Vibepollo", customBinary));
+        }
+
+        [Fact]
+        public void LogParser_ExtractDirFromDisplayIcon_AndStreamingServerInstallDirOf()
+        {
+            Assert.Equal(@"C:\Program Files\Vibepollo",
+                LogParser.ExtractDirFromDisplayIcon("\"C:\\Program Files\\Vibepollo\\sunshine.exe\",0"));
+            Assert.Equal(@"C:\Program Files\Apollo",
+                LogParser.ExtractDirFromDisplayIcon(@"C:\Program Files\Apollo\sunshine.exe,0"));
+            Assert.Null(LogParser.ExtractDirFromDisplayIcon(""));
+
+            Assert.Equal(@"C:\Program Files\Vibepollo",
+                StreamingServer.InstallDirOf("\"C:\\Program Files\\Vibepollo\\tools\\sunshinesvc.exe\" --service"));
+            Assert.Equal(@"C:\Program Files\Sunshine",
+                StreamingServer.InstallDirOf(@"C:\Program Files\Sunshine\tools\sunshinesvc.exe --service"));
+            Assert.Null(StreamingServer.InstallDirOf(@"C:\Program Files\Other\other.exe"));
+        }
+
+        [Fact]
+        public void JitterBuffer_PrebufferKeepalive_IgnoresLateAndDropsStaleWithoutPlc()
+        {
+            // Late keepalive (seq <= first) must not start playout before TargetFrames accumulate.
+            var jbLate = new MicJitterBuffer(40); // TargetFrames = 2
+            jbLate.Push(10, false, new byte[] { 10 });
+            jbLate.Push(9, true, ReadOnlySpan<byte>.Empty);
+            jbLate.PopFrame(out MicJitterAction a1, out _);
+            Assert.Equal(MicJitterAction.Silence, a1);
+            Assert.Equal(0, jbLate.PlcFrames);
+
+            // Equal seq keepalive must also be ignored.
+            jbLate.Push(10, true, ReadOnlySpan<byte>.Empty);
+            jbLate.PopFrame(out MicJitterAction a2, out _);
+            Assert.Equal(MicJitterAction.Silence, a2);
+            Assert.Equal(0, jbLate.PlcFrames);
+
+            // Far-ahead keepalive clears stale prebuffer and increments PacketsDropped without PLC.
+            var jbFar = new MicJitterBuffer(40);
+            jbFar.Push(10, false, new byte[] { 10 });
+            jbFar.Push(50, true, ReadOnlySpan<byte>.Empty);
+            jbFar.PopFrame(out MicJitterAction a3, out _);
+            Assert.Equal(MicJitterAction.Silence, a3);
+            Assert.Equal(1, jbFar.PacketsDropped);
+            Assert.Equal(0, jbFar.PlcFrames);
+        }
+
+        [Fact]
+        public void MicShare_EarlySinkFaultBeforeActive_AbortsStartWithoutSwitchingDefaultMic()
+        {
+            bool prevEnabled = MicShare.Enabled;
+            bool prevAuto = MicShare.AutoSwitchDefaultMic;
+            string prevTarget = MicShare.TargetDevice;
+
+            try
+            {
+                MicShare.Enabled = true;
+                MicShare.AutoSwitchDefaultMic = true;
+                MicShare.TargetDevice = "";
+
+                var backend = new FakeMicAudioBackend
+                {
+                    RenderEndpoints = { new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)") },
+                    CaptureEndpoints = { new MicAudioEndpoint("c-steam", "Microphone (Steam Streaming Microphone)") },
+                    SyncEarlyFaultReason = "audio device lost (0x88890004)",
+                };
+                using var mic = new MicShare(backend, udpPort: 0, idleTimeoutMs: 5_000)
+                {
+                    IsStreamActiveProvider = () => true,
+                };
+
+                string reply = mic.HandleStart("client-a", k => Convert.ToBase64String(k));
+                Assert.Contains("\"err\":\"no_virtual_mic\"", reply);
+                Assert.False(mic.GetStatusSnapshot().Active);
+                Assert.Equal("c-headset", backend.CurrentDefaultCaptureId);
+                Assert.Empty(backend.SwitchedTo);
+                Assert.Equal(1, backend.SinkDisposeCount);
+                Assert.Contains("0x88890004", mic.GetStatusSnapshot().LastEvent);
+                Assert.Contains("sink_init_failed", mic.GetStatusSnapshot().LastError);
             }
             finally
             {

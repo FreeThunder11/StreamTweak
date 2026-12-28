@@ -17,8 +17,12 @@ namespace StreamTweak.Tests
         {
             public List<MicAudioEndpoint> RenderEndpoints { get; } = new();
             public List<MicAudioEndpoint> CaptureEndpoints { get; } = new();
+            public SteamMicConfigState? SteamConfig { get; set; }
             public Func<int>? OnTryEnable { get; set; }
             public int TryEnableCalls { get; private set; }
+            public List<string> FormatUpdatedDeviceIds { get; } = new();
+            public List<string> ExclusiveDisabledDeviceIds { get; } = new();
+            public List<(string Id, float Db)> GainUpdated { get; } = new();
 
             public IReadOnlyList<MicAudioEndpoint> ListRenderEndpoints() => RenderEndpoints;
             public IReadOnlyList<MicAudioEndpoint> ListCaptureEndpoints() => CaptureEndpoints;
@@ -29,9 +33,64 @@ namespace StreamTweak.Tests
                 return OnTryEnable?.Invoke() ?? 0;
             }
 
-            public IDisposable? OpenRenderSink(MicAudioEndpoint endpoint, Func<Span<short>, bool> fillPcmFrame, Action<string> onFault) => null;
+            public IDisposable? OpenRenderSink(MicAudioEndpoint endpoint, Func<Span<short>, bool> fillPcmFrame, Action<string> onFault, out string? error)
+            {
+                error = null;
+                return null;
+            }
+
             public DefaultCaptureSnapshot? SwitchDefaultCaptureTo(string captureDeviceId) => null;
             public void RestoreDefaultCapture(DefaultCaptureSnapshot snapshot) { }
+
+            public SteamMicConfigState? InspectSteamStreamingMicrophone() => SteamConfig;
+
+            public bool TrySetEndpointDeviceFormat(string deviceId, int channels, int sampleRate, int bitsPerSample, uint channelMask, out string error)
+            {
+                error = "";
+                FormatUpdatedDeviceIds.Add(deviceId);
+                if (SteamConfig == null)
+                {
+                    error = "missing state";
+                    return false;
+                }
+                var updated = new AudioEndpointFormat(channels, sampleRate, bitsPerSample, IsPcm: true, channelMask);
+                if (string.Equals(SteamConfig.RenderId, deviceId, StringComparison.OrdinalIgnoreCase))
+                    SteamConfig = SteamConfig with { RenderFormat = updated };
+                else if (string.Equals(SteamConfig.CaptureId, deviceId, StringComparison.OrdinalIgnoreCase))
+                    SteamConfig = SteamConfig with { CaptureFormat = updated };
+                return true;
+            }
+
+            public bool TryDisableExclusiveMode(string deviceId, out string error)
+            {
+                error = "";
+                ExclusiveDisabledDeviceIds.Add(deviceId);
+                if (SteamConfig != null)
+                {
+                    if (string.Equals(SteamConfig.RenderId, deviceId, StringComparison.OrdinalIgnoreCase))
+                        SteamConfig = SteamConfig with { RenderExclusiveAllowed = false };
+                    else if (string.Equals(SteamConfig.CaptureId, deviceId, StringComparison.OrdinalIgnoreCase))
+                        SteamConfig = SteamConfig with { CaptureExclusiveAllowed = false };
+                }
+                return true;
+            }
+
+            public bool TrySetCaptureGainDb(string captureDeviceId, float targetDb, out float? previousDb, out string error)
+            {
+                error = "";
+                previousDb = SteamConfig?.CaptureGainDb;
+                GainUpdated.Add((captureDeviceId, targetDb));
+                if (SteamConfig != null)
+                    SteamConfig = SteamConfig with { CaptureGainDb = targetDb };
+                return true;
+            }
+        }
+
+        private static SteamMicConfigState ReadySteamConfig(string rId = "r-steam", string cId = "c-steam")
+        {
+            var target = new AudioEndpointFormat(2, 48000, 32, IsPcm: true, 0x3);
+            return new SteamMicConfigState(rId, "Speakers (Steam Streaming Microphone)", cId, "Microphone (Steam Streaming Microphone)",
+                target, target, RenderExclusiveAllowed: false, CaptureExclusiveAllowed: false, CaptureGainDb: 0.0f);
         }
 
         private sealed class FakePlatform : IVirtualMicPlatform
@@ -44,6 +103,7 @@ namespace StreamTweak.Tests
 
             public int FindSteamCalls { get; private set; }
             public int InstallSteamCalls { get; private set; }
+            public int RestartAudioCalls { get; private set; }
             public int DownloadCalls { get; private set; }
             public int VerifyCalls { get; private set; }
             public int RunInstallerCalls { get; private set; }
@@ -63,6 +123,15 @@ namespace StreamTweak.Tests
                 rebootRequired = res.Reboot;
                 error = res.Error;
                 return res.Ok;
+            }
+
+            public bool RestartAudioResult { get; set; } = true;
+
+            public bool TryRestartWindowsAudioServices(CancellationToken ct, out string error)
+            {
+                RestartAudioCalls++;
+                error = RestartAudioResult ? "" : "service restart failed";
+                return RestartAudioResult;
             }
 
             public Task DownloadVbCableZipAsync(string url, string destZipPath, long maxBytes, CancellationToken ct)
@@ -212,7 +281,8 @@ namespace StreamTweak.Tests
         [Fact]
         public async Task Provision_AlreadyReady_PerformsNoActions()
         {
-            var backend = new FakeMicBackend();
+            // Configured Steam Streaming Microphone
+            var backend = new FakeMicBackend { SteamConfig = ReadySteamConfig() };
             backend.RenderEndpoints.Add(new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)"));
             backend.CaptureEndpoints.Add(new MicAudioEndpoint("c-steam", "Microphone (Steam Streaming Microphone)"));
             var platform = new FakePlatform();
@@ -223,7 +293,147 @@ namespace StreamTweak.Tests
             Assert.Equal(VirtualMicProvisionStatus.AlreadyReady, res.Status);
             Assert.Equal(0, res.ExitCode);
             Assert.Equal(0, backend.TryEnableCalls);
+            Assert.Empty(backend.FormatUpdatedDeviceIds);
+            Assert.Equal(0, platform.RestartAudioCalls);
             Assert.Equal(0, platform.FindSteamCalls);
+            Assert.Equal(0, platform.DownloadCalls);
+
+            // VB-CABLE already ready
+            var cableBackend = new FakeMicBackend();
+            cableBackend.RenderEndpoints.Add(new MicAudioEndpoint("r-cable", "CABLE Input (VB-Audio Virtual Cable)"));
+            cableBackend.CaptureEndpoints.Add(new MicAudioEndpoint("c-cable", "CABLE Output (VB-Audio Virtual Cable)"));
+            var cableRes = await new VirtualMicProvisioner(cableBackend, platform).ProvisionAsync(allowVbCable: true);
+            Assert.Equal(VirtualMicProvisionStatus.AlreadyReady, cableRes.Status);
+            Assert.Equal(0, platform.RestartAudioCalls);
+        }
+
+        [Fact]
+        public void SteamMicNeedsConfiguration_DetectsAllRawDefaultsAndMismatches()
+        {
+            var ready = ReadySteamConfig();
+            Assert.False(VirtualMicProvisioner.SteamMicNeedsConfiguration(ready));
+            Assert.False(VirtualMicProvisioner.SteamMicNeedsConfiguration(ready with { CaptureGainDb = 1.0f }));
+            Assert.False(VirtualMicProvisioner.SteamMicNeedsConfiguration(ready with { CaptureGainDb = null }));
+
+            // 8ch render
+            var ch8 = ready with { RenderFormat = new AudioEndpointFormat(8, 48000, 32, true, 0x63F) };
+            Assert.True(VirtualMicProvisioner.SteamMicNeedsConfiguration(ch8));
+            Assert.Contains("8ch", VirtualMicProvisioner.DescribeSteamMicIssues(ch8));
+
+            // 16-bit vs 32-bit mismatch
+            var bitMismatch = ready with { RenderFormat = new AudioEndpointFormat(2, 48000, 16, true, 0x3) };
+            Assert.True(VirtualMicProvisioner.SteamMicNeedsConfiguration(bitMismatch));
+            Assert.True(bitMismatch.RenderFormatNeedsFix);
+            Assert.False(bitMismatch.CaptureFormatNeedsFix);
+
+            // 44.1 kHz vs 48 kHz mismatch
+            var rateMismatch = ready with { CaptureFormat = new AudioEndpointFormat(2, 44100, 32, true, 0x3) };
+            Assert.True(VirtualMicProvisioner.SteamMicNeedsConfiguration(rateMismatch));
+
+            // Exclusive mode on
+            Assert.True(VirtualMicProvisioner.SteamMicNeedsConfiguration(ready with { RenderExclusiveAllowed = true }));
+            Assert.True(VirtualMicProvisioner.SteamMicNeedsConfiguration(ready with { CaptureExclusiveAllowed = true }));
+
+            // +30 dB capture gain
+            var gainBoost = ready with { CaptureGainDb = 30.0f };
+            Assert.True(VirtualMicProvisioner.SteamMicNeedsConfiguration(gainBoost));
+            Assert.Contains("30.0 dB", VirtualMicProvisioner.DescribeSteamMicIssues(gainBoost));
+        }
+
+        [Fact]
+        public async Task Provision_ActiveSteamMicNeedsConfig_ConfiguresOnlyDifferingEndpointAndRestartsOnce()
+        {
+            var backend = new FakeMicBackend
+            {
+                SteamConfig = new SteamMicConfigState(
+                    "r-steam",
+                    "Speakers (Steam Streaming Microphone)",
+                    "c-steam",
+                    "Microphone (Steam Streaming Microphone)",
+                    new AudioEndpointFormat(8, 48000, 32, true, 0x63F),
+                    new AudioEndpointFormat(2, 48000, 32, true, 0x3), // already target — must NOT call SetDeviceFormat!
+                    RenderExclusiveAllowed: true,
+                    CaptureExclusiveAllowed: true,
+                    CaptureGainDb: 30.0f),
+            };
+            backend.RenderEndpoints.Add(new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)"));
+            backend.CaptureEndpoints.Add(new MicAudioEndpoint("c-steam", "Microphone (Steam Streaming Microphone)"));
+            var platform = new FakePlatform();
+
+            var res = await new VirtualMicProvisioner(backend, platform).ProvisionAsync(allowVbCable: true);
+
+            Assert.Equal(VirtualMicProvisionStatus.ConfiguredSteamMic, res.Status);
+            Assert.Equal(0, res.ExitCode);
+            Assert.Equal(new[] { "r-steam" }, backend.FormatUpdatedDeviceIds);
+            Assert.Equal(1, platform.RestartAudioCalls);
+            Assert.Equal(new[] { "r-steam", "c-steam" }, backend.ExclusiveDisabledDeviceIds);
+            Assert.Single(backend.GainUpdated);
+            Assert.Equal(0.0f, backend.GainUpdated[0].Db);
+            Assert.False(backend.SteamConfig!.NeedsConfiguration);
+        }
+
+        [Fact]
+        public async Task Provision_ActiveSteamMicOnlyExclusiveAndGain_DoesNotRestartAudioServices()
+        {
+            var backend = new FakeMicBackend
+            {
+                SteamConfig = ReadySteamConfig() with
+                {
+                    RenderExclusiveAllowed = true,
+                    CaptureGainDb = 24.0f,
+                },
+            };
+            backend.RenderEndpoints.Add(new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)"));
+            backend.CaptureEndpoints.Add(new MicAudioEndpoint("c-steam", "Microphone (Steam Streaming Microphone)"));
+            var platform = new FakePlatform();
+
+            var res = await new VirtualMicProvisioner(backend, platform).ProvisionAsync(allowVbCable: true);
+
+            Assert.Equal(VirtualMicProvisionStatus.ConfiguredSteamMic, res.Status);
+            Assert.Equal(0, res.ExitCode);
+            Assert.Empty(backend.FormatUpdatedDeviceIds);
+            Assert.Equal(0, platform.RestartAudioCalls);
+            Assert.Equal(new[] { "r-steam" }, backend.ExclusiveDisabledDeviceIds);
+            Assert.Single(backend.GainUpdated);
+        }
+
+        [Fact]
+        public async Task Provision_ActiveSteamMicConfigFails_ReturnsFailedWithoutDownloadingVbCable()
+        {
+            var backend = new FakeMicBackend
+            {
+                SteamConfig = ReadySteamConfig() with
+                {
+                    RenderFormat = new AudioEndpointFormat(8, 48000, 16, true, 0x63F),
+                },
+            };
+            backend.RenderEndpoints.Add(new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)"));
+            backend.CaptureEndpoints.Add(new MicAudioEndpoint("c-steam", "Microphone (Steam Streaming Microphone)"));
+            var platform = new FakePlatform { RestartAudioResult = false };
+
+            var res = await new VirtualMicProvisioner(backend, platform).ProvisionAsync(allowVbCable: true);
+
+            Assert.Equal(VirtualMicProvisionStatus.Failed, res.Status);
+            Assert.Equal(1, res.ExitCode);
+            Assert.Equal(1, platform.RestartAudioCalls);
+            Assert.Equal(0, platform.DownloadCalls);
+        }
+
+        [Fact]
+        public async Task Provision_OrphanSteamRenderWithPairedVbCable_SelectsVbCableAsAlreadyReady()
+        {
+            var backend = new FakeMicBackend();
+            backend.RenderEndpoints.Add(new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)"));
+            backend.RenderEndpoints.Add(new MicAudioEndpoint("r-cable", "CABLE Input (VB-Audio Virtual Cable)"));
+            backend.CaptureEndpoints.Add(new MicAudioEndpoint("c-cable", "CABLE Output (VB-Audio Virtual Cable)"));
+            var platform = new FakePlatform();
+
+            var res = await new VirtualMicProvisioner(backend, platform).ProvisionAsync(allowVbCable: true);
+
+            Assert.Equal(VirtualMicProvisionStatus.AlreadyReady, res.Status);
+            Assert.Equal(0, res.ExitCode);
+            Assert.Equal("CABLE Input (VB-Audio Virtual Cable)", res.DeviceName);
+            Assert.Equal(0, platform.RestartAudioCalls);
             Assert.Equal(0, platform.DownloadCalls);
         }
 
@@ -286,6 +496,14 @@ namespace StreamTweak.Tests
                         Assert.Equal(@"ROOT\SteamStreamingMicrophone", hwid);
                         backend.RenderEndpoints.Add(new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)"));
                         backend.CaptureEndpoints.Add(new MicAudioEndpoint("c-steam", "Microphone (Steam Streaming Microphone)"));
+                        backend.SteamConfig = new SteamMicConfigState(
+                            "r-steam", "Speakers (Steam Streaming Microphone)",
+                            "c-steam", "Microphone (Steam Streaming Microphone)",
+                            new AudioEndpointFormat(8, 48000, 16, true, 0x63F),
+                            new AudioEndpointFormat(2, 44100, 32, true, 0x3),
+                            RenderExclusiveAllowed: true,
+                            CaptureExclusiveAllowed: true,
+                            CaptureGainDb: 30.0f);
                         return (true, false, "");
                     },
                 };
@@ -297,6 +515,9 @@ namespace StreamTweak.Tests
                 Assert.Equal(0, res.ExitCode);
                 Assert.Equal(1, platform.InstallSteamCalls);
                 Assert.Equal(0, platform.DownloadCalls);
+                Assert.Equal(new[] { "r-steam", "c-steam" }, backend.FormatUpdatedDeviceIds);
+                Assert.Equal(1, platform.RestartAudioCalls);
+                Assert.False(backend.SteamConfig!.NeedsConfiguration);
             }
             finally
             {

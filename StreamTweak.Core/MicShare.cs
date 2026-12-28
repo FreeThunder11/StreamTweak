@@ -64,9 +64,18 @@ namespace StreamTweak
                     {
                         if (_queue.Count > 0)
                         {
+                            uint first = FirstKey();
+                            if (seq <= first)
+                                return true;
+                            if (seq - first > (uint)_maxBufferedFrames)
+                            {
+                                Interlocked.Add(ref _packetsDropped, _queue.Count);
+                                _queue.Clear();
+                                return true;
+                            }
                             // Flush a short prebuffered tail so it cannot linger into the next utterance.
                             _queue[seq] = new Entry(true, null);
-                            _nextSeq = FirstKey();
+                            _nextSeq = first;
                             _started = true;
                             _consecutivePlc = 0;
                         }
@@ -220,7 +229,9 @@ namespace StreamTweak
         int Port,
         long PacketsRx,
         long PacketsDropped,
-        long PlcFrames);
+        long PlcFrames,
+        string LastEvent = "",
+        string LastError = "");
 
     /// <summary>
     /// Host side of encrypted client-to-host microphone passthrough over UDP 47997.
@@ -269,6 +280,7 @@ namespace StreamTweak
             public long PacketsDropped;
             public long DecodeDropped;
             public Task? ReceiveTask;
+            public string? EarlyFault;
             public int Stopped;
         }
 
@@ -281,6 +293,8 @@ namespace StreamTweak
         private readonly object _startLock = new();
         private readonly Timer _sweepTimer;
         private ActiveSession? _active;
+        private string _lastEvent = "No MICSTART received yet";
+        private string _lastError = "";
         private int _sweepRunning;
         private bool _disposed;
 
@@ -306,7 +320,15 @@ namespace StreamTweak
             AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
         }
 
-        public static MicAudioEndpoint? ResolveVirtualMicEndpoint(string? preferredDevice, IReadOnlyList<MicAudioEndpoint> renderEndpoints)
+        public static MicAudioEndpoint? ResolveVirtualMicEndpoint(
+            string? preferredDevice,
+            IReadOnlyList<MicAudioEndpoint> renderEndpoints)
+            => ResolveVirtualMicEndpoint(preferredDevice, renderEndpoints, captureEndpoints: null);
+
+        internal static MicAudioEndpoint? ResolveVirtualMicEndpoint(
+            string? preferredDevice,
+            IReadOnlyList<MicAudioEndpoint> renderEndpoints,
+            IReadOnlyList<MicAudioEndpoint>? captureEndpoints)
         {
             if (renderEndpoints.Count == 0) return null;
 
@@ -322,19 +344,38 @@ namespace StreamTweak
                 if (!string.IsNullOrEmpty(sub.Id)) return sub;
             }
 
-            return WasapiMicBackend.FindKnownVirtualMicRenderEndpoint(renderEndpoints);
+            return WasapiMicBackend.FindKnownVirtualMicRenderEndpoint(renderEndpoints, captureEndpoints);
         }
 
         public IReadOnlyList<string> ListRenderDeviceNames()
             => _backend.ListRenderEndpoints().Select(e => e.Name).ToList();
 
+        public SteamMicConfigState? InspectSteamMicConfig()
+            => _backend.InspectSteamStreamingMicrophone();
+
+        private void SetDiagnostic(string lastEvent, string lastError)
+        {
+            lock (_lock)
+            {
+                _lastEvent = lastEvent;
+                _lastError = lastError;
+            }
+        }
+
         public MicStatusSnapshot GetStatusSnapshot()
         {
             ActiveSession? s;
-            lock (_lock) s = _active;
+            string lastEvent;
+            string lastError;
+            lock (_lock)
+            {
+                s = _active;
+                lastEvent = _lastEvent;
+                lastError = _lastError;
+            }
 
             if (s == null)
-                return new MicStatusSnapshot(Enabled, false, "", "", _udpPort == 0 ? DefaultPort : _udpPort, 0, 0, 0);
+                return new MicStatusSnapshot(Enabled, false, "", "", _udpPort == 0 ? DefaultPort : _udpPort, 0, 0, 0, lastEvent, lastError);
 
             long dropped = Interlocked.Read(ref s.PacketsDropped)
                          + Interlocked.Read(ref s.DecodeDropped)
@@ -347,80 +388,118 @@ namespace StreamTweak
                 s.Port,
                 Interlocked.Read(ref s.PacketsRx),
                 dropped,
-                s.Jitter.PlcFrames);
+                s.Jitter.PlcFrames,
+                lastEvent,
+                lastError);
         }
 
         public string HandleStart(string clientId, Func<byte[], string?> wrapForClient)
         {
             bool notifyReplaced = false;
-            bool notifyStarted = false;
+            bool notifyChanged = false;
             string reply;
 
             lock (_startLock)
             {
-                if (_disposed || !Enabled) return ErrorJson("disabled");
-                if (IsStreamActiveProvider == null || !IsStreamActiveProvider()) return ErrorJson("no_stream");
-
-                ActiveSession? existingToReplace = null;
-                lock (_lock)
+                if (_disposed || !Enabled)
                 {
-                    if (_active != null)
-                    {
-                        if (!string.Equals(_active.ClientId, clientId, StringComparison.OrdinalIgnoreCase))
-                            return ErrorJson("busy");
-                        existingToReplace = _active;
-                        _active = null;
-                    }
+                    SetDiagnostic("Declined: disabled", "disabled");
+                    DebugLogger.Log($"MicShare: MICSTART declined for {clientId} (disabled)");
+                    notifyChanged = true;
+                    reply = ErrorJson("disabled");
                 }
-
-                if (existingToReplace != null)
+                else if (IsStreamActiveProvider == null || !IsStreamActiveProvider())
                 {
-                    TearDown(existingToReplace, "restarted by same client");
-                    notifyReplaced = true;
-                }
-
-                MicAudioEndpoint? endpoint = ResolveVirtualMicEndpoint(TargetDevice, _backend.ListRenderEndpoints());
-                bool needsCaptureEnable = endpoint != null
-                    && WasapiMicBackend.IsKnownVirtualMicEndpointName(endpoint.Value.Name)
-                    && WasapiMicBackend.FindPairedCaptureEndpoint(endpoint.Value.Name, _backend.ListCaptureEndpoints()) == null;
-                if (endpoint == null || needsCaptureEnable)
-                {
-                    int enabled = 0;
-                    try { enabled = _backend.TryEnableDisabledVirtualMic(); } catch { }
-                    if (enabled > 0)
-                    {
-                        for (int i = 0; i <= 5; i++)
-                        {
-                            if (i > 0) Thread.Sleep(100);
-                            if (endpoint == null)
-                                endpoint = ResolveVirtualMicEndpoint(TargetDevice, _backend.ListRenderEndpoints());
-                            if (endpoint != null
-                                && (!WasapiMicBackend.IsKnownVirtualMicEndpointName(endpoint.Value.Name)
-                                    || WasapiMicBackend.FindPairedCaptureEndpoint(endpoint.Value.Name, _backend.ListCaptureEndpoints()) != null))
-                            {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (endpoint == null)
-                {
-                    reply = ErrorJson("no_virtual_mic");
+                    SetDiagnostic("Declined: no_stream", "no_stream");
+                    DebugLogger.Log($"MicShare: MICSTART declined for {clientId} (no_stream)");
+                    notifyChanged = true;
+                    reply = ErrorJson("no_stream");
                 }
                 else
                 {
-                    reply = StartSessionLocked(clientId, endpoint.Value, wrapForClient, out notifyStarted);
+                    ActiveSession? existingToReplace = null;
+                    bool busy = false;
+                    lock (_lock)
+                    {
+                        if (_active != null)
+                        {
+                            if (!string.Equals(_active.ClientId, clientId, StringComparison.OrdinalIgnoreCase))
+                            {
+                                busy = true;
+                            }
+                            else
+                            {
+                                existingToReplace = _active;
+                                _active = null;
+                            }
+                        }
+                    }
+
+                    if (busy)
+                    {
+                        DebugLogger.Log($"MicShare: MICSTART declined for {clientId} (busy)");
+                        reply = ErrorJson("busy");
+                    }
+                    else
+                    {
+                        if (existingToReplace != null)
+                        {
+                            TearDown(existingToReplace, "restarted by same client");
+                            notifyReplaced = true;
+                        }
+
+                        var renders = _backend.ListRenderEndpoints();
+                        var captures = _backend.ListCaptureEndpoints();
+                        MicAudioEndpoint? endpoint = ResolveVirtualMicEndpoint(TargetDevice, renders, captures);
+                        bool needsCaptureEnable = endpoint != null
+                            && WasapiMicBackend.IsKnownVirtualMicEndpointName(endpoint.Value.Name)
+                            && WasapiMicBackend.FindPairedCaptureEndpoint(endpoint.Value.Name, captures) == null;
+                        if (endpoint == null || needsCaptureEnable)
+                        {
+                            int enabled = 0;
+                            try { enabled = _backend.TryEnableDisabledVirtualMic(); } catch { }
+                            if (enabled > 0)
+                            {
+                                for (int i = 0; i <= 5; i++)
+                                {
+                                    if (i > 0) Thread.Sleep(100);
+                                    renders = _backend.ListRenderEndpoints();
+                                    captures = _backend.ListCaptureEndpoints();
+                                    endpoint = ResolveVirtualMicEndpoint(TargetDevice, renders, captures);
+                                    if (endpoint != null
+                                        && (!WasapiMicBackend.IsKnownVirtualMicEndpointName(endpoint.Value.Name)
+                                            || WasapiMicBackend.FindPairedCaptureEndpoint(endpoint.Value.Name, captures) != null))
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        // Fallback to render-only when no paired capture exists (e.g. AutoSwitchDefaultMic off).
+                        endpoint ??= ResolveVirtualMicEndpoint(TargetDevice, _backend.ListRenderEndpoints());
+                        if (endpoint == null)
+                        {
+                            SetDiagnostic("Declined: no_virtual_mic", "no_virtual_mic");
+                            DebugLogger.Log($"MicShare: MICSTART declined for {clientId} (no_virtual_mic)");
+                            notifyChanged = true;
+                            reply = ErrorJson("no_virtual_mic");
+                        }
+                        else
+                        {
+                            reply = StartSessionLocked(clientId, endpoint.Value, wrapForClient, out notifyChanged);
+                        }
+                    }
                 }
             }
 
             if (notifyReplaced) StateChanged?.Invoke();
-            if (notifyStarted) StateChanged?.Invoke();
+            if (notifyChanged) StateChanged?.Invoke();
             return reply;
         }
 
-        private string StartSessionLocked(string clientId, MicAudioEndpoint endpoint, Func<byte[], string?> wrapForClient, out bool started)
+        private string StartSessionLocked(string clientId, MicAudioEndpoint endpoint, Func<byte[], string?> wrapForClient, out bool notifyChanged)
         {
-            started = false;
+            notifyChanged = true;
             byte[] key = RandomNumberGenerator.GetBytes(MicCrypto.KeySize);
             byte[] sid = RandomNumberGenerator.GetBytes(MicCrypto.SessionIdSize);
             string? wrappedKey = wrapForClient(key);
@@ -428,6 +507,8 @@ namespace StreamTweak
             {
                 CryptographicOperations.ZeroMemory(key);
                 CryptographicOperations.ZeroMemory(sid);
+                SetDiagnostic("Declined: no_cert", "no_cert");
+                DebugLogger.Log($"MicShare: MICSTART declined for {clientId} (no_cert)");
                 return ErrorJson("no_cert");
             }
 
@@ -443,6 +524,7 @@ namespace StreamTweak
                 udp?.Dispose();
                 CryptographicOperations.ZeroMemory(key);
                 CryptographicOperations.ZeroMemory(sid);
+                SetDiagnostic("Declined: udp_bind_failed", "udp_bind_failed");
                 return ErrorJson("udp_bind_failed");
             }
 
@@ -480,20 +562,33 @@ namespace StreamTweak
                 IDisposable? sink = _backend.OpenRenderSink(
                     endpoint,
                     pcmOut => FillPcmFrame(created, pcmOut),
-                    reason => StopIfSame(created, reason));
+                    reason => OnSinkFault(created, reason),
+                    out string? sinkError);
 
                 if (sink == null)
                 {
-                    TearDown(created, "audio sink init failed");
+                    string evt = string.IsNullOrWhiteSpace(sinkError)
+                        ? "Declined: audio sink init failed"
+                        : $"Declined: audio sink init failed ({sinkError})";
+                    string err = string.IsNullOrWhiteSpace(sinkError)
+                        ? "sink_init_failed"
+                        : $"sink_init_failed: {sinkError}";
+                    SetDiagnostic(evt, err);
+                    TearDown(created, "audio sink init failed", updateDiagnostic: false);
                     return ErrorJson("no_virtual_mic");
                 }
                 created.Sink = sink;
 
                 CancellationToken ct = created.Cts.Token;
                 bool raceLost = false;
+                string? earlyFault = null;
                 lock (_lock)
                 {
-                    if (_disposed || _active != null)
+                    if (created.EarlyFault != null)
+                    {
+                        earlyFault = created.EarlyFault;
+                    }
+                    else if (_disposed || _active != null)
                     {
                         raceLost = true;
                     }
@@ -504,12 +599,22 @@ namespace StreamTweak
                     }
                 }
 
-                if (raceLost)
+                if (earlyFault != null)
                 {
-                    TearDown(created, _disposed ? "disposed" : "concurrent start");
-                    return ErrorJson(_disposed ? "disabled" : "busy");
+                    SetDiagnostic($"Declined: audio sink faulted ({earlyFault})", $"sink_init_failed: {earlyFault}");
+                    TearDown(created, $"early fault: {earlyFault}", updateDiagnostic: false);
+                    return ErrorJson("no_virtual_mic");
                 }
 
+                if (raceLost)
+                {
+                    string reason = _disposed ? "disabled" : "busy";
+                    SetDiagnostic($"Declined: {reason}", reason);
+                    TearDown(created, _disposed ? "disposed" : "concurrent start", updateDiagnostic: false);
+                    return ErrorJson(reason);
+                }
+
+                string activeEvent = "Active: streaming (auto-switch off)";
                 if (AutoSwitchDefaultMic)
                 {
                     var capture = WasapiMicBackend.FindPairedCaptureEndpoint(
@@ -528,12 +633,29 @@ namespace StreamTweak
                             }
                             if (restoreNow)
                                 _backend.RestoreDefaultCapture(snapshot);
+                            else
+                                activeEvent = "Active: switched default mic";
                         }
+                        else
+                        {
+                            activeEvent = "Active: default mic unchanged";
+                        }
+                    }
+                    else
+                    {
+                        activeEvent = "Active: no paired capture mic";
+                    }
+                }
+                lock (_lock)
+                {
+                    if (ReferenceEquals(_active, created) && Volatile.Read(ref created.Stopped) == 0)
+                    {
+                        _lastEvent = activeEvent;
+                        _lastError = "";
                     }
                 }
 
                 DebugLogger.Log($"MicShare: started for {clientId} on UDP {boundPort} -> '{endpoint.Name}'");
-                started = true;
 
                 return JsonSerializer.Serialize(new
                 {
@@ -552,13 +674,14 @@ namespace StreamTweak
             catch (Exception ex)
             {
                 DebugLogger.Log($"MicShare: start failed: {ex.Message}");
+                SetDiagnostic($"Declined: start failed ({ex.Message})", $"start_failed: {ex.Message}");
                 if (session != null)
                 {
                     lock (_lock)
                     {
                         if (ReferenceEquals(_active, session)) _active = null;
                     }
-                    TearDown(session, "start exception");
+                    TearDown(session, "start exception", updateDiagnostic: false);
                 }
                 else
                 {
@@ -607,6 +730,8 @@ namespace StreamTweak
                 packetsRx = s.PacketsRx,
                 packetsDropped = s.PacketsDropped,
                 plcFrames = s.PlcFrames,
+                lastEvent = s.LastEvent,
+                lastError = s.LastError,
             });
         }
 
@@ -623,7 +748,24 @@ namespace StreamTweak
             StateChanged?.Invoke();
         }
 
-        private void StopIfSame(ActiveSession session, string reason)
+        private void OnSinkFault(ActiveSession session, string reason)
+        {
+            bool removed = false;
+            lock (_lock)
+            {
+                session.EarlyFault ??= reason;
+                if (ReferenceEquals(_active, session))
+                {
+                    _active = null;
+                    removed = true;
+                }
+            }
+            if (!removed) return;
+            TearDown(session, reason, updateDiagnostic: true, isFault: true);
+            StateChanged?.Invoke();
+        }
+
+        private void StopIfSame(ActiveSession session, string reason, bool isFault = false)
         {
             bool removed = false;
             lock (_lock)
@@ -635,7 +777,7 @@ namespace StreamTweak
                 }
             }
             if (!removed) return;
-            TearDown(session, reason);
+            TearDown(session, reason, updateDiagnostic: true, isFault: isFault);
             StateChanged?.Invoke();
         }
 
@@ -755,9 +897,17 @@ namespace StreamTweak
             }
         }
 
-        private void TearDown(ActiveSession session, string reason)
+        private void TearDown(ActiveSession session, string reason, bool updateDiagnostic = true, bool isFault = false)
         {
             if (Interlocked.Exchange(ref session.Stopped, 1) != 0) return;
+
+            if (updateDiagnostic && !string.Equals(reason, "restarted by same client", StringComparison.Ordinal))
+            {
+                if (isFault)
+                    SetDiagnostic($"Fault: {reason}", reason);
+                else
+                    SetDiagnostic($"Stopped: {reason}", "");
+            }
 
             try { session.Cts.Cancel(); } catch { }
             try { session.Udp.Dispose(); } catch { }

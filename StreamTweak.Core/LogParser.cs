@@ -186,6 +186,16 @@ namespace StreamTweak
             log = FindLogViaProgramFilesScan();
             if (log != null) return log;
 
+            // Step 3: fallback — check ApolloService / SunshineService registry ImagePath without repeating earlier scans.
+            foreach (string svcName in new[] { "ApolloService", "SunshineService" })
+            {
+                var info = FindStreamingAppViaServiceRegistry(svcName);
+                string? installDir = info?.ExePath != null ? Path.GetDirectoryName(info.ExePath) : null;
+                if (!string.IsNullOrEmpty(installDir))
+                    log = FindLogInInstallDir(installDir, info!.AppName);
+                if (log != null) return log;
+            }
+
             VerboseLog("No streaming service log file found");
             return null;
         }
@@ -271,6 +281,15 @@ namespace StreamTweak
                             {
                                 VerboseLog($"Uninstall registry: found {appName} → {installDir}");
                                 return installDir;
+                            }
+
+                            string? displayIcon = subKey.GetValue("DisplayIcon") as string;
+                            string? iconDir = ExtractDirFromDisplayIcon(displayIcon);
+                            if (!string.IsNullOrEmpty(iconDir) && Directory.Exists(iconDir) &&
+                                (File.Exists(Path.Combine(iconDir, "sunshine.exe")) || Directory.Exists(Path.Combine(iconDir, "config"))))
+                            {
+                                VerboseLog($"Uninstall DisplayIcon: found {appName} → {iconDir}");
+                                return iconDir;
                             }
                         }
                         catch { }
@@ -510,35 +529,32 @@ namespace StreamTweak
         {
             try
             {
+                var pids = new HashSet<int>();
                 var serverInfo = FindStreamingAppInfo();
-                if (serverInfo?.ExePath == null)
+                if (serverInfo?.ExePath != null)
                 {
-                    VerboseLog("UDP check: no streaming server installed");
+                    string exeName = Path.GetFileNameWithoutExtension(serverInfo.ExePath);
+                    CollectProcessIds(exeName, pids);
+                }
+
+                // Fallback when discovery misses or Vibepollo/Apollo runs under sunshine.exe / fork name.
+                if (pids.Count == 0)
+                {
+                    foreach (string name in new[] { "sunshine", "apollo", "vibepollo", "vibeshine" })
+                        CollectProcessIds(name, pids);
+                }
+
+                if (pids.Count == 0)
+                {
+                    VerboseLog("UDP check: no streaming server process running");
                     return false;
                 }
 
-                string exeName = Path.GetFileNameWithoutExtension(serverInfo.ExePath);
-                int[] pids;
-                var procs = Process.GetProcessesByName(exeName);
-                try
-                {
-                    pids = procs.Select(p => p.Id).ToArray();
-                }
-                finally
-                {
-                    foreach (var p in procs) p.Dispose();
-                }
-
-                if (pids.Length == 0)
-                {
-                    VerboseLog($"UDP check: {exeName} is not running");
-                    return false;
-                }
-
-                int[] ports = UdpSockets.PortsOwnedBy(pids);
+                int[] pidArray = pids.ToArray();
+                int[] ports = UdpSockets.PortsOwnedBy(pidArray);
                 VerboseLog(ports.Length > 0
-                    ? $"UDP check: {exeName} holds {string.Join(", ", ports)} — a client is streaming"
-                    : $"UDP check: {exeName} holds no UDP socket — no client streaming");
+                    ? $"UDP check: PIDs [{string.Join(", ", pidArray)}] hold {string.Join(", ", ports)} — a client is streaming"
+                    : $"UDP check: PIDs [{string.Join(", ", pidArray)}] hold no UDP socket — no client streaming");
                 return ports.Length > 0;
             }
             catch (Exception ex)
@@ -547,6 +563,22 @@ namespace StreamTweak
                 // costly mistake is the other one — ending a session that is running.
                 DebugLog($"UDP check error: {ex.Message}");
                 return false;
+            }
+        }
+
+        private static void CollectProcessIds(string exeName, HashSet<int> pids)
+        {
+            Process[]? procs = null;
+            try
+            {
+                procs = Process.GetProcessesByName(exeName);
+                foreach (var p in procs) pids.Add(p.Id);
+            }
+            catch { }
+            finally
+            {
+                if (procs != null)
+                    foreach (var p in procs) p.Dispose();
             }
         }
 
@@ -665,7 +697,82 @@ namespace StreamTweak
                     }
                 }
 
+            // Fallback: inspect ApolloService / SunshineService ImagePath in the Services registry key.
+            foreach (string svcName in new[] { "ApolloService", "SunshineService" })
+            {
+                var info = FindStreamingAppViaServiceRegistry(svcName);
+                if (info != null) return info;
+            }
+
             return null;
+        }
+
+        internal static string? PickStreamingServerExecutable(string appName, IEnumerable<string> exePaths)
+        {
+            var filtered = exePaths
+                .Where(p =>
+                {
+                    string file = Path.GetFileNameWithoutExtension(p);
+                    return !string.IsNullOrEmpty(file)
+                        && !file.StartsWith("uninstall", StringComparison.OrdinalIgnoreCase)
+                        && !file.StartsWith("unins", StringComparison.OrdinalIgnoreCase);
+                })
+                .ToList();
+
+            if (filtered.Count == 0) return null;
+
+            return filtered.FirstOrDefault(f => string.Equals(Path.GetFileNameWithoutExtension(f), appName, StringComparison.OrdinalIgnoreCase))
+                ?? filtered.FirstOrDefault(f => string.Equals(Path.GetFileNameWithoutExtension(f), "sunshine", StringComparison.OrdinalIgnoreCase))
+                ?? filtered.FirstOrDefault(f =>
+                {
+                    string n = Path.GetFileNameWithoutExtension(f);
+                    return string.Equals(n, "apollo", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(n, "vibepollo", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(n, "vibeshine", StringComparison.OrdinalIgnoreCase);
+                })
+                ?? filtered.FirstOrDefault(f => Path.GetFileNameWithoutExtension(f).Contains(appName, StringComparison.OrdinalIgnoreCase))
+                ?? filtered.FirstOrDefault();
+        }
+
+        internal static string? ExtractDirFromDisplayIcon(string? displayIcon)
+        {
+            if (string.IsNullOrWhiteSpace(displayIcon)) return null;
+            string s = displayIcon.Trim();
+            if (s.StartsWith('"'))
+            {
+                int close = s.IndexOf('"', 1);
+                s = close > 1 ? s.Substring(1, close - 1) : s.Trim('"');
+            }
+            int comma = s.LastIndexOf(',');
+            if (comma > 0 && int.TryParse(s[(comma + 1)..].Trim(), out _))
+                s = s[..comma].Trim();
+            try { return Path.GetDirectoryName(s); }
+            catch { return null; }
+        }
+
+        private static StreamingAppInfo? FindStreamingAppViaServiceRegistry(string serviceName)
+        {
+            try
+            {
+                using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}");
+                if (key == null) return null;
+                string? imagePath = key.GetValue("ImagePath") as string;
+                string? installDir = StreamingServer.InstallDirOf(imagePath);
+                if (string.IsNullOrEmpty(installDir) || !Directory.Exists(installDir)) return null;
+
+                string displayName = key.GetValue("DisplayName") as string ?? "";
+                string folderName = Path.GetFileName(installDir.TrimEnd(Path.DirectorySeparatorChar));
+                string appName = KnownAppNames.FirstOrDefault(n =>
+                    folderName.Contains(n, StringComparison.OrdinalIgnoreCase) ||
+                    displayName.Contains(n, StringComparison.OrdinalIgnoreCase))
+                    ?? (string.Equals(serviceName, "ApolloService", StringComparison.OrdinalIgnoreCase) ? "Apollo" : "Sunshine");
+
+                return BuildStreamingAppInfo(appName, installDir);
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private static StreamingAppInfo? BuildStreamingAppInfo(string appName, string installDir)
@@ -675,9 +782,7 @@ namespace StreamTweak
             try
             {
                 var exes = Directory.GetFiles(installDir, "*.exe", SearchOption.TopDirectoryOnly);
-                info.ExePath = exes.FirstOrDefault(f =>
-                    Path.GetFileNameWithoutExtension(f).Contains(appName, StringComparison.OrdinalIgnoreCase))
-                    ?? exes.FirstOrDefault();
+                info.ExePath = PickStreamingServerExecutable(appName, exes);
             }
             catch { }
 

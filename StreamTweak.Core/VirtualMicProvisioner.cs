@@ -20,6 +20,7 @@ namespace StreamTweak
     {
         AlreadyReady,
         EnabledExisting,
+        ConfiguredSteamMic,
         InstalledSteamMic,
         InstalledVbCable,
         RebootRequired,
@@ -36,6 +37,7 @@ namespace StreamTweak
         {
             VirtualMicProvisionStatus.AlreadyReady => 0,
             VirtualMicProvisionStatus.EnabledExisting => 0,
+            VirtualMicProvisionStatus.ConfiguredSteamMic => 0,
             VirtualMicProvisionStatus.InstalledSteamMic => 0,
             VirtualMicProvisionStatus.InstalledVbCable => 0,
             VirtualMicProvisionStatus.RebootRequired => 3010,
@@ -48,6 +50,7 @@ namespace StreamTweak
     {
         string? FindSteamMicInfPath();
         bool TryInstallSteamMicDriver(string infPath, string hardwareId, CancellationToken ct, out bool rebootRequired, out string error);
+        bool TryRestartWindowsAudioServices(CancellationToken ct, out string error);
         Task DownloadVbCableZipAsync(string url, string destZipPath, long maxBytes, CancellationToken ct);
         bool VerifyAuthenticodeSignature(string filePath, IReadOnlyList<string> expectedSubjectSubstrings, out string detail);
         int RunInstallerProcess(string exePath, string arguments, string workingDirectory, int timeoutMs, CancellationToken ct);
@@ -91,15 +94,135 @@ namespace StreamTweak
         public VirtualMicProvisionResult Provision(bool allowVbCable, CancellationToken ct = default)
             => ProvisionAsync(allowVbCable, ct).GetAwaiter().GetResult();
 
+        private const int SteamMicTargetChannels = 2;
+        private const int SteamMicTargetSampleRate = 48000;
+        private const int SteamMicTargetBitsPerSample = 32;
+        private const uint SteamMicTargetChannelMask = 0x3; // FRONT_LEFT | FRONT_RIGHT
+
+        public static bool SteamMicNeedsConfiguration(SteamMicConfigState? state) => state?.NeedsConfiguration ?? false;
+
+        public static string DescribeSteamMicIssues(SteamMicConfigState? state)
+        {
+            if (state == null) return "Steam Streaming Microphone endpoints missing";
+            var issues = new List<string>();
+            if (state.RenderFormatNeedsFix)
+                issues.Add($"render {(state.RenderFormat?.ToString() ?? "unknown")}");
+            if (state.CaptureFormatNeedsFix)
+                issues.Add($"capture {(state.CaptureFormat?.ToString() ?? "unknown")}");
+            if (state.ExclusiveNeedsFix)
+                issues.Add("exclusive mode on");
+            if (state.CaptureGainNeedsFix)
+                issues.Add($"capture {state.CaptureGainDb:+#0.0;-#0.0;0.0} dB");
+            return issues.Count > 0 ? string.Join(", ", issues) : "configured";
+        }
+
+        private async Task<(bool Ok, bool Changed, string Error)> ConfigureSteamStreamingMicrophoneAsync(CancellationToken ct)
+        {
+            var state = _backend.InspectSteamStreamingMicrophone();
+            if (state == null)
+                return (false, false, "Steam Streaming Microphone endpoints not found.");
+
+            if (!SteamMicNeedsConfiguration(state))
+                return (true, false, "");
+
+            bool changed = false;
+            if (state.AnyFormatNeedsFix)
+            {
+                // Setting an endpoint to its current format returns E_ACCESSDENIED — only change differing sides.
+                if (state.RenderFormatNeedsFix)
+                {
+                    if (!_backend.TrySetEndpointDeviceFormat(state.RenderId, SteamMicTargetChannels, SteamMicTargetSampleRate, SteamMicTargetBitsPerSample, SteamMicTargetChannelMask, out string fmtErr))
+                        return (false, changed, $"Steam Mic render format update failed: {fmtErr}");
+                    changed = true;
+                }
+
+                if (state.CaptureFormatNeedsFix)
+                {
+                    if (!_backend.TrySetEndpointDeviceFormat(state.CaptureId, SteamMicTargetChannels, SteamMicTargetSampleRate, SteamMicTargetBitsPerSample, SteamMicTargetChannelMask, out string fmtErr))
+                        return (false, changed, $"Steam Mic capture format update failed: {fmtErr}");
+                    changed = true;
+                }
+
+                if (!_platform.TryRestartWindowsAudioServices(ct, out string svcErr))
+                    return (false, changed, $"Restarting Windows audio services failed: {svcErr}");
+
+                const int stepMs = 500;
+                const int timeoutMs = 15_000;
+                SteamMicConfigState? refreshed = null;
+                for (int elapsed = 0; elapsed <= timeoutMs; elapsed += stepMs)
+                {
+                    if (elapsed > 0)
+                        await _platform.DelayAsync(stepMs, ct).ConfigureAwait(false);
+                    refreshed = _backend.InspectSteamStreamingMicrophone();
+                    if (refreshed != null && !refreshed.AnyFormatNeedsFix)
+                        break;
+                }
+
+                if (refreshed == null)
+                    return (false, changed, "Steam Streaming Microphone endpoints did not reappear after audio restart.");
+                if (refreshed.AnyFormatNeedsFix)
+                    return (false, changed, $"Steam Streaming Microphone format did not apply ({DescribeSteamMicIssues(refreshed)}).");
+                state = refreshed;
+            }
+
+            if (state.RenderExclusiveAllowed)
+            {
+                if (!_backend.TryDisableExclusiveMode(state.RenderId, out string exclErr))
+                    return (false, changed, $"Disabling render exclusive mode failed: {exclErr}");
+                changed = true;
+            }
+
+            if (state.CaptureExclusiveAllowed)
+            {
+                if (!_backend.TryDisableExclusiveMode(state.CaptureId, out string exclErr))
+                    return (false, changed, $"Disabling capture exclusive mode failed: {exclErr}");
+                changed = true;
+            }
+
+            if (state.CaptureGainNeedsFix)
+            {
+                if (!_backend.TrySetCaptureGainDb(state.CaptureId, 0.0f, out float? prevDb, out string gainErr))
+                    return (false, changed, $"Resetting capture gain failed: {gainErr}");
+                Log($"VirtualMic: Steam Mic capture gain reset ({prevDb?.ToString("0.0") ?? "?"} dB -> 0.0 dB)");
+                changed = true;
+            }
+
+            var finalState = _backend.InspectSteamStreamingMicrophone();
+            if (finalState == null || finalState.NeedsConfiguration)
+                return (false, changed, $"Steam Streaming Microphone verification failed ({DescribeSteamMicIssues(finalState)}).");
+
+            return (true, changed, "");
+        }
+
+        private static bool IsSteamMicName(string name) =>
+            name.Contains("Steam Streaming Microphone", StringComparison.OrdinalIgnoreCase);
+
         public async Task<VirtualMicProvisionResult> ProvisionAsync(bool allowVbCable, CancellationToken ct = default)
         {
-            // Step 1: already active.
+            // Step 1: already active (still verify & fix Steam Streaming Microphone defaults).
             var existing = FindActiveVirtualMic();
             if (existing != null)
+            {
+                if (IsSteamMicName(existing.Value.Name))
+                {
+                    var cfg = await ConfigureSteamStreamingMicrophoneAsync(ct).ConfigureAwait(false);
+                    if (!cfg.Ok)
+                        return new VirtualMicProvisionResult(
+                            VirtualMicProvisionStatus.Failed,
+                            cfg.Error,
+                            existing.Value.Name);
+                    if (cfg.Changed)
+                        return new VirtualMicProvisionResult(
+                            VirtualMicProvisionStatus.ConfiguredSteamMic,
+                            "Configured Steam Streaming Microphone (2ch 48kHz 32-bit PCM, exclusive off, 0 dB gain).",
+                            existing.Value.Name);
+                }
+
                 return new VirtualMicProvisionResult(
                     VirtualMicProvisionStatus.AlreadyReady,
                     $"Virtual microphone already active: {existing.Value.Name}",
                     existing.Value.Name);
+            }
 
             // Step 2: enable disabled known virtual microphone endpoints.
             int enabledCount = 0;
@@ -110,10 +233,22 @@ namespace StreamTweak
             {
                 var enabledEp = await WaitForVirtualMicEndpointAsync(timeoutMs: 2000, ct).ConfigureAwait(false);
                 if (enabledEp != null)
+                {
+                    if (IsSteamMicName(enabledEp.Value.Name))
+                    {
+                        var cfg = await ConfigureSteamStreamingMicrophoneAsync(ct).ConfigureAwait(false);
+                        if (!cfg.Ok)
+                            return new VirtualMicProvisionResult(
+                                VirtualMicProvisionStatus.Failed,
+                                cfg.Error,
+                                enabledEp.Value.Name);
+                    }
+
                     return new VirtualMicProvisionResult(
                         VirtualMicProvisionStatus.EnabledExisting,
                         $"Enabled disabled virtual microphone: {enabledEp.Value.Name}",
                         enabledEp.Value.Name);
+                }
             }
 
             // Step 3: install Steam Streaming Microphone from local WHQL package (0 downloads).
@@ -161,10 +296,19 @@ namespace StreamTweak
                         catch (Exception ex) { Log($"VirtualMic: post-Steam TryEnableDisabledVirtualMic failed: {ex.Message}"); }
                         var steamEp = await WaitForVirtualMicEndpointAsync(timeoutMs: 5000, ct, retryEnableAtMs: 2500).ConfigureAwait(false);
                         if (steamEp != null)
+                        {
+                            var cfg = await ConfigureSteamStreamingMicrophoneAsync(ct).ConfigureAwait(false);
+                            if (!cfg.Ok)
+                                return new VirtualMicProvisionResult(
+                                    VirtualMicProvisionStatus.Failed,
+                                    cfg.Error,
+                                    steamEp.Value.Name);
+
                             return new VirtualMicProvisionResult(
                                 VirtualMicProvisionStatus.InstalledSteamMic,
                                 $"Installed Steam Streaming Microphone: {steamEp.Value.Name}",
                                 steamEp.Value.Name);
+                        }
 
                         if (rebootRequired)
                             return new VirtualMicProvisionResult(
@@ -265,10 +409,9 @@ namespace StreamTweak
 
         private MicAudioEndpoint? FindActiveVirtualMic()
         {
-            var render = WasapiMicBackend.FindKnownVirtualMicRenderEndpoint(_backend.ListRenderEndpoints());
-            if (render == null) return null;
-            var capture = WasapiMicBackend.FindPairedCaptureEndpoint(render.Value.Name, _backend.ListCaptureEndpoints());
-            return capture != null ? render : null;
+            var renders = _backend.ListRenderEndpoints();
+            var captures = _backend.ListCaptureEndpoints();
+            return WasapiMicBackend.FindKnownVirtualMicRenderEndpoint(renders, captures);
         }
 
         private async Task<MicAudioEndpoint?> WaitForVirtualMicEndpointAsync(
@@ -871,6 +1014,7 @@ namespace StreamTweak
                             continue;
 
                         uint cmRes = CM_Get_DevNode_Status(out uint status, out uint problem, devInfo.DevInst, 0);
+                        bool wasDisabledAndEnabled = false;
                         if (cmRes == 0 && (status & DN_HAS_PROBLEM) != 0 && problem == CM_PROB_DISABLED)
                         {
                             var propParams = new SP_PROPCHANGE_PARAMS
@@ -889,10 +1033,11 @@ namespace StreamTweak
                             {
                                 SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, presentSet, ref devInfo);
                                 cmRes = CM_Get_DevNode_Status(out status, out problem, devInfo.DevInst, 0);
+                                wasDisabledAndEnabled = cmRes == 0 && (status & DN_HAS_PROBLEM) == 0;
                             }
                         }
 
-                        if (cmRes == 0 && (status & DN_HAS_PROBLEM) == 0)
+                        if (wasDisabledAndEnabled)
                             return true;
 
                         if (!UpdateDriverForPlugAndPlayDevicesW(IntPtr.Zero, hardwareId, infPath, INSTALLFLAG_FORCE, out rebootRequired))
@@ -1225,6 +1370,300 @@ namespace StreamTweak
 
         public Task DelayAsync(int milliseconds, CancellationToken ct) => Task.Delay(milliseconds, ct);
 
+        public bool TryRestartWindowsAudioServices(CancellationToken ct, out string error)
+        {
+            error = "";
+            const uint SC_MANAGER_CONNECT = 0x0001;
+            const uint SERVICE_QUERY_STATUS = 0x0004;
+            const uint SERVICE_ENUMERATE_DEPENDENTS = 0x0008;
+            const uint SERVICE_START = 0x0010;
+            const uint SERVICE_STOP = 0x0020;
+            const uint SERVICE_ACTIVE = 0x00000001;
+            const uint SERVICE_CONTROL_STOP = 0x00000001;
+            const uint SERVICE_STOPPED = 0x00000001;
+            const uint SERVICE_START_PENDING = 0x00000002;
+            const uint SERVICE_STOP_PENDING = 0x00000003;
+            const uint SERVICE_RUNNING = 0x00000004;
+            const int ERROR_MORE_DATA = 234;
+            const int ERROR_SERVICE_ALREADY_RUNNING = 1056;
+            const int ERROR_SERVICE_NOT_ACTIVE = 1062;
+            const int WaitTimeoutMs = 15_000;
+
+            IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+            if (scm == IntPtr.Zero)
+            {
+                error = $"OpenSCManagerW failed (Win32 {Marshal.GetLastWin32Error()})";
+                return false;
+            }
+
+            var stoppedDependents = new List<string>();
+            IntPtr builderSvc = IntPtr.Zero;
+            try
+            {
+                builderSvc = OpenServiceW(scm, "AudioEndpointBuilder", SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS | SERVICE_STOP | SERVICE_START);
+                if (builderSvc == IntPtr.Zero)
+                {
+                    error = $"OpenServiceW(AudioEndpointBuilder) failed (Win32 {Marshal.GetLastWin32Error()})";
+                    return false;
+                }
+
+                bool stopFailed = false;
+                string stopError = "";
+                bool startOk = true;
+                string startError = "";
+                try
+                {
+                    uint depBytes = 0;
+                    uint depCount = 0;
+                    bool ok = EnumDependentServicesW(builderSvc, SERVICE_ACTIVE, IntPtr.Zero, 0, out depBytes, out depCount);
+                    if (!ok && Marshal.GetLastWin32Error() == ERROR_MORE_DATA && depBytes > 0)
+                    {
+                        IntPtr depBuf = Marshal.AllocHGlobal((int)depBytes);
+                        try
+                        {
+                            if (EnumDependentServicesW(builderSvc, SERVICE_ACTIVE, depBuf, depBytes, out _, out depCount))
+                            {
+                                int entrySize = Marshal.SizeOf<ENUM_SERVICE_STATUSW>();
+                                for (int i = 0; i < (int)depCount; i++)
+                                {
+                                    var entry = Marshal.PtrToStructure<ENUM_SERVICE_STATUSW>(depBuf + (i * entrySize));
+                                    string? name = Marshal.PtrToStringUni(entry.lpServiceName);
+                                    if (!string.IsNullOrWhiteSpace(name))
+                                        stoppedDependents.Add(name);
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            Marshal.FreeHGlobal(depBuf);
+                        }
+                    }
+
+                    foreach (string depName in stoppedDependents)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (!StopServiceAndWait(scm, depName, WaitTimeoutMs, SERVICE_QUERY_STATUS | SERVICE_STOP, SERVICE_CONTROL_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING, ERROR_SERVICE_NOT_ACTIVE, out string err))
+                        {
+                            Log($"VirtualMic: warning stopping dependent service '{depName}': {err}");
+                            stopFailed = true;
+                            stopError = $"{depName}: {err}";
+                        }
+                    }
+
+                    if (!stopFailed)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (!StopServiceAndWait(scm, "AudioEndpointBuilder", WaitTimeoutMs, SERVICE_QUERY_STATUS | SERVICE_STOP, SERVICE_CONTROL_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING, ERROR_SERVICE_NOT_ACTIVE, out string bErr))
+                        {
+                            stopFailed = true;
+                            stopError = $"AudioEndpointBuilder: {bErr}";
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    stopFailed = true;
+                    stopError = ex.Message;
+                }
+                finally
+                {
+                    // Always bring AudioEndpointBuilder, Audiosrv, and previously active dependents back online.
+                    if (!StartServiceAndWait(scm, "AudioEndpointBuilder", WaitTimeoutMs, SERVICE_QUERY_STATUS | SERVICE_START, SERVICE_RUNNING, SERVICE_STOPPED, SERVICE_START_PENDING, SERVICE_STOP_PENDING, ERROR_SERVICE_ALREADY_RUNNING, out string bStartErr))
+                    {
+                        Log($"VirtualMic: failed starting AudioEndpointBuilder: {bStartErr}");
+                        startOk = false;
+                        startError = $"Start AudioEndpointBuilder failed: {bStartErr}";
+                    }
+
+                    var toStart = new List<string> { "Audiosrv" };
+                    for (int i = stoppedDependents.Count - 1; i >= 0; i--)
+                    {
+                        string dep = stoppedDependents[i];
+                        if (!toStart.Contains(dep, StringComparer.OrdinalIgnoreCase))
+                            toStart.Add(dep);
+                    }
+
+                    foreach (string svcName in toStart)
+                    {
+                        if (!StartServiceAndWait(scm, svcName, WaitTimeoutMs, SERVICE_QUERY_STATUS | SERVICE_START, SERVICE_RUNNING, SERVICE_STOPPED, SERVICE_START_PENDING, SERVICE_STOP_PENDING, ERROR_SERVICE_ALREADY_RUNNING, out string depStartErr))
+                        {
+                            Log($"VirtualMic: warning starting service '{svcName}': {depStartErr}");
+                            if (string.Equals(svcName, "Audiosrv", StringComparison.OrdinalIgnoreCase))
+                            {
+                                startOk = false;
+                                if (string.IsNullOrEmpty(startError))
+                                    startError = $"Start Audiosrv failed: {depStartErr}";
+                            }
+                        }
+                    }
+                }
+
+                if (stopFailed || !startOk)
+                {
+                    error = !string.IsNullOrEmpty(startError) ? startError : stopError;
+                    return false;
+                }
+
+                Log("VirtualMic: restarted AudioEndpointBuilder and dependent audio services");
+                return true;
+            }
+            finally
+            {
+                if (builderSvc != IntPtr.Zero) CloseServiceHandle(builderSvc);
+                CloseServiceHandle(scm);
+            }
+        }
+
+        private static bool StopServiceAndWait(
+            IntPtr scm,
+            string name,
+            int timeoutMs,
+            uint access,
+            uint controlStop,
+            uint stateStopped,
+            uint stateStopPending,
+            int errNotActive,
+            out string error)
+        {
+            error = "";
+            IntPtr svc = OpenServiceW(scm, name, access);
+            if (svc == IntPtr.Zero)
+            {
+                error = $"OpenServiceW failed (Win32 {Marshal.GetLastWin32Error()})";
+                return false;
+            }
+
+            try
+            {
+                if (!QueryServiceStatus(svc, out var status))
+                {
+                    error = $"QueryServiceStatus failed (Win32 {Marshal.GetLastWin32Error()})";
+                    return false;
+                }
+                if (status.dwCurrentState == stateStopped)
+                    return true;
+
+                if (status.dwCurrentState != stateStopPending && !ControlService(svc, controlStop, out status))
+                {
+                    int winErr = Marshal.GetLastWin32Error();
+                    if (winErr == errNotActive) return true;
+                    error = $"ControlService(STOP) failed (Win32 {winErr})";
+                    return false;
+                }
+
+                long deadline = Environment.TickCount64 + timeoutMs;
+                while (status.dwCurrentState != stateStopped)
+                {
+                    if (Environment.TickCount64 >= deadline)
+                    {
+                        error = "Timed out waiting for service to stop.";
+                        return false;
+                    }
+                    Thread.Sleep(150);
+                    if (!QueryServiceStatus(svc, out status))
+                    {
+                        error = $"QueryServiceStatus failed (Win32 {Marshal.GetLastWin32Error()})";
+                        return false;
+                    }
+                }
+                return true;
+            }
+            finally
+            {
+                CloseServiceHandle(svc);
+            }
+        }
+
+        private static bool StartServiceAndWait(
+            IntPtr scm,
+            string name,
+            int timeoutMs,
+            uint access,
+            uint stateRunning,
+            uint stateStopped,
+            uint stateStartPending,
+            uint stateStopPending,
+            int errAlreadyRunning,
+            out string error)
+        {
+            error = "";
+            IntPtr svc = OpenServiceW(scm, name, access);
+            if (svc == IntPtr.Zero)
+            {
+                error = $"OpenServiceW failed (Win32 {Marshal.GetLastWin32Error()})";
+                return false;
+            }
+
+            try
+            {
+                if (!QueryServiceStatus(svc, out var status))
+                {
+                    error = $"QueryServiceStatus failed (Win32 {Marshal.GetLastWin32Error()})";
+                    return false;
+                }
+                if (status.dwCurrentState == stateRunning)
+                    return true;
+
+                // Wait for any in-progress stop to finish before calling StartServiceW;
+                // otherwise StartServiceW fails with ERROR_SERVICE_ALREADY_RUNNING (1056).
+                long deadline = Environment.TickCount64 + timeoutMs;
+                while (status.dwCurrentState == stateStopPending)
+                {
+                    if (Environment.TickCount64 >= deadline)
+                    {
+                        error = "Timed out waiting for service to finish stopping before start.";
+                        return false;
+                    }
+                    Thread.Sleep(150);
+                    if (!QueryServiceStatus(svc, out status))
+                    {
+                        error = $"QueryServiceStatus failed (Win32 {Marshal.GetLastWin32Error()})";
+                        return false;
+                    }
+                }
+                if (status.dwCurrentState == stateRunning)
+                    return true;
+
+                if (status.dwCurrentState != stateStartPending)
+                {
+                    if (!StartServiceW(svc, 0, IntPtr.Zero))
+                    {
+                        int winErr = Marshal.GetLastWin32Error();
+                        if (winErr != errAlreadyRunning)
+                        {
+                            error = $"StartServiceW failed (Win32 {winErr})";
+                            return false;
+                        }
+                    }
+                }
+
+                deadline = Environment.TickCount64 + timeoutMs;
+                while (status.dwCurrentState != stateRunning)
+                {
+                    if (Environment.TickCount64 >= deadline)
+                    {
+                        error = "Timed out waiting for service to start.";
+                        return false;
+                    }
+                    Thread.Sleep(150);
+                    if (!QueryServiceStatus(svc, out status))
+                    {
+                        error = $"QueryServiceStatus failed (Win32 {Marshal.GetLastWin32Error()})";
+                        return false;
+                    }
+                }
+                return true;
+            }
+            finally
+            {
+                CloseServiceHandle(svc);
+            }
+        }
+
         private static bool MatchesCertificatePublisher(X509Certificate2 cert, IReadOnlyList<string> expectedSubstrings)
         {
             foreach (var rdn in cert.SubjectName.EnumerateRelativeDistinguishedNames())
@@ -1389,6 +1828,47 @@ namespace StreamTweak
             public uint cbStruct;
             public IntPtr pCert;
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct SERVICE_STATUS
+        {
+            public uint dwServiceType;
+            public uint dwCurrentState;
+            public uint dwControlsAccepted;
+            public uint dwWin32ExitCode;
+            public uint dwServiceSpecificExitCode;
+            public uint dwCheckPoint;
+            public uint dwWaitHint;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct ENUM_SERVICE_STATUSW
+        {
+            public IntPtr lpServiceName;
+            public IntPtr lpDisplayName;
+            public SERVICE_STATUS ServiceStatus;
+        }
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr OpenSCManagerW(string? machineName, string? databaseName, uint desiredAccess);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr OpenServiceW(IntPtr scManager, string serviceName, uint desiredAccess);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool EnumDependentServicesW(IntPtr service, uint serviceState, IntPtr services, uint bufSize, out uint bytesNeeded, out uint servicesReturned);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool QueryServiceStatus(IntPtr service, out SERVICE_STATUS serviceStatus);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool ControlService(IntPtr service, uint control, out SERVICE_STATUS serviceStatus);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool StartServiceW(IntPtr service, uint numServiceArgs, IntPtr serviceArgVectors);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool CloseServiceHandle(IntPtr scObject);
 
         [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool SetupDiGetINFClassW(string infName, out Guid classGuid, StringBuilder className, uint classNameSize, out uint requiredSize);

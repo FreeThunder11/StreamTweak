@@ -207,6 +207,7 @@ namespace StreamTweak.Services
         // Shared across SetupView navigations so tab switches keep setup progress and reboot notices.
         public bool IsSettingUpVirtualMic { get; set; }
         public bool VirtualMicSetupRebootRequired { get; set; }
+        public bool VirtualMicSetupPendingVerify { get; set; }
         public string? VirtualMicSetupMessage { get; set; }
 
         public event Action? VirtualMicSetupStateChanged;

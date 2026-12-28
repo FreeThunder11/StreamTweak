@@ -87,7 +87,7 @@ namespace StreamTweak
         }
 
         // "<folder>\tools\sunshinesvc.exe" --service → <folder>
-        private static string? InstallDirOf(string? pathName)
+        internal static string? InstallDirOf(string? pathName)
         {
             if (string.IsNullOrWhiteSpace(pathName)) return null;
             string p = pathName.Trim();
