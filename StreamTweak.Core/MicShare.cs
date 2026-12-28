@@ -338,6 +338,7 @@ namespace StreamTweak
             public Task? ReceiveTask;
             public string? EarlyFault;
             public int Stopped;
+            public readonly ManualResetEventSlim TearDownDone = new(false);
         }
 
         private readonly IMicAudioBackend _backend;
@@ -594,7 +595,6 @@ namespace StreamTweak
                             else
                             {
                                 existingToReplace = _active;
-                                _active = null;
                             }
                         }
                     }
@@ -608,7 +608,8 @@ namespace StreamTweak
                     {
                         if (existingToReplace != null)
                         {
-                            TearDown(existingToReplace, "restarted by same client");
+                            if (!TearDown(existingToReplace, "restarted by same client"))
+                                existingToReplace.TearDownDone.Wait(2000);
                             notifyReplaced = true;
                         }
 
@@ -902,16 +903,10 @@ namespace StreamTweak
             lock (_lock)
             {
                 if (_active != null && string.Equals(_active.ClientId, clientId, StringComparison.OrdinalIgnoreCase))
-                {
                     toStop = _active;
-                    _active = null;
-                }
             }
-            if (toStop != null)
-            {
-                TearDown(toStop, "MICEND");
+            if (toStop != null && TearDown(toStop, "MICEND"))
                 StateChanged?.Invoke();
-            }
             return "{\"v\":1,\"ok\":true}";
         }
 
@@ -958,47 +953,34 @@ namespace StreamTweak
         public void StopSession(string reason)
         {
             ActiveSession? toStop;
-            lock (_lock)
-            {
-                toStop = _active;
-                _active = null;
-            }
+            lock (_lock) toStop = _active;
             if (toStop == null) return;
-            TearDown(toStop, reason);
-            StateChanged?.Invoke();
+            if (TearDown(toStop, reason))
+                StateChanged?.Invoke();
+            else
+                toStop.TearDownDone.Wait(2000);
         }
 
         private void OnSinkFault(ActiveSession session, string reason)
         {
-            bool removed = false;
+            bool isActive;
             lock (_lock)
             {
                 session.EarlyFault ??= reason;
-                if (ReferenceEquals(_active, session))
-                {
-                    _active = null;
-                    removed = true;
-                }
+                isActive = ReferenceEquals(_active, session);
             }
-            if (!removed) return;
-            TearDown(session, reason, updateDiagnostic: true, isFault: true);
-            StateChanged?.Invoke();
+            if (!isActive) return;
+            if (TearDown(session, reason, updateDiagnostic: true, isFault: true))
+                StateChanged?.Invoke();
         }
 
         private void StopIfSame(ActiveSession session, string reason, bool isFault = false)
         {
-            bool removed = false;
-            lock (_lock)
-            {
-                if (ReferenceEquals(_active, session))
-                {
-                    _active = null;
-                    removed = true;
-                }
-            }
-            if (!removed) return;
-            TearDown(session, reason, updateDiagnostic: true, isFault: isFault);
-            StateChanged?.Invoke();
+            bool isActive;
+            lock (_lock) isActive = ReferenceEquals(_active, session);
+            if (!isActive) return;
+            if (TearDown(session, reason, updateDiagnostic: true, isFault: isFault))
+                StateChanged?.Invoke();
         }
 
         private static bool FillPcmFrame(ActiveSession session, Span<short> pcmOut)
@@ -1105,7 +1087,7 @@ namespace StreamTweak
             {
                 ActiveSession? current;
                 lock (_lock) current = _active;
-                if (current == null) return;
+                if (current == null || Volatile.Read(ref current.Stopped) != 0) return;
 
                 long now = Environment.TickCount64;
                 if (now - Volatile.Read(ref current.LastPacketMs) > _idleTimeoutMs)
@@ -1313,64 +1295,77 @@ namespace StreamTweak
         private static string FormatVolumeDiag(AudioVolumeLevel? vol) =>
             vol.HasValue ? WasapiMicBackend.FormatVolumeLevel(vol.Value) : "n/a";
 
-        private void TearDown(ActiveSession session, string reason, bool updateDiagnostic = true, bool isFault = false)
+        private bool TearDown(ActiveSession session, string reason, bool updateDiagnostic = true, bool isFault = false)
         {
-            if (Interlocked.Exchange(ref session.Stopped, 1) != 0) return;
+            if (Interlocked.Exchange(ref session.Stopped, 1) != 0) return false;
 
-            if (updateDiagnostic && !string.Equals(reason, "restarted by same client", StringComparison.Ordinal))
+            try
             {
-                if (isFault)
-                    SetDiagnostic($"Fault: {reason}", reason);
-                else
-                    SetDiagnostic($"Stopped: {reason}", "");
-            }
+                if (updateDiagnostic && !string.Equals(reason, "restarted by same client", StringComparison.Ordinal))
+                {
+                    if (isFault)
+                        SetDiagnostic($"Fault: {reason}", reason);
+                    else
+                        SetDiagnostic($"Stopped: {reason}", "");
+                }
 
-            try { session.Cts.Cancel(); } catch { }
-            try { session.Udp.Dispose(); } catch { }
-            if (session.ReceiveTask != null)
+                try { session.Cts.Cancel(); } catch { }
+                try { session.Udp.Dispose(); } catch { }
+                if (session.ReceiveTask != null)
+                {
+                    try { session.ReceiveTask.Wait(500); } catch { }
+                }
+                try { session.Sink?.Dispose(); } catch { }
+
+                DefaultCaptureSnapshot? snap;
+                lock (_lock)
+                {
+                    snap = session.SavedDefaultCapture;
+                    session.SavedDefaultCapture = null;
+                }
+                if (snap != null)
+                {
+                    try { _backend.RestoreDefaultCapture(snap); } catch { }
+                }
+
+                try { session.Decoder.Dispose(); } catch { }
+                try { session.Gcm.Dispose(); } catch { }
+                try { session.Cts.Dispose(); } catch { }
+
+                CryptographicOperations.ZeroMemory(session.Key);
+                CryptographicOperations.ZeroMemory(session.Sid);
+
+                long rx = Interlocked.Read(ref session.PacketsRx);
+                long voice = Interlocked.Read(ref session.VoicePacketsRx);
+                long ka = Interlocked.Read(ref session.KeepalivePacketsRx);
+                long drop = Interlocked.Read(ref session.PacketsDropped)
+                          + Interlocked.Read(ref session.DecodeDropped)
+                          + session.Jitter.PacketsDropped;
+                long decoded = Interlocked.Read(ref session.DecodedFrames);
+                long nonSilent = Interlocked.Read(ref session.DecodedNonSilentFrames);
+                int peakAbs = Volatile.Read(ref session.DecodedPeakAbs);
+                int rmsAbs = Volatile.Read(ref session.DecodedRmsAbs);
+                float? maxRenderPeak = ReadNullablePeak(Volatile.Read(ref session.MaxRenderPeakBits));
+                float? maxCapturePeak = ReadNullablePeak(Volatile.Read(ref session.MaxCapturePeakBits));
+                bool hijacked;
+                lock (_lock) hijacked = session.DefaultCaptureHijacked;
+                DebugLogger.Log(
+                    $"MicShare: stopped for {session.ClientId} ({reason}) — rx={rx} (voice={voice}, keepalive={ka}), " +
+                    $"dropped={drop}, plc={session.Jitter.PlcFrames}, decoded={decoded} (nonSilent={nonSilent}), " +
+                    $"peak={peakAbs} ({FormatPeakDbfs(peakAbs)}), rms={rmsAbs} ({FormatPeakDbfs(rmsAbs)}), " +
+                    $"maxRenderPeak={FormatMeter(maxRenderPeak)}, maxCapturePeak={FormatMeter(maxCapturePeak)}, " +
+                    $"defaultHijacked={hijacked}");
+                return true;
+            }
+            finally
             {
-                try { session.ReceiveTask.Wait(500); } catch { }
+                lock (_lock)
+                {
+                    if (ReferenceEquals(_active, session))
+                        _active = null;
+                }
+                session.TearDownDone.Set();
             }
-            try { session.Sink?.Dispose(); } catch { }
-
-            DefaultCaptureSnapshot? snap;
-            lock (_lock)
-            {
-                snap = session.SavedDefaultCapture;
-                session.SavedDefaultCapture = null;
-            }
-            if (snap != null)
-            {
-                try { _backend.RestoreDefaultCapture(snap); } catch { }
-            }
-
-            try { session.Decoder.Dispose(); } catch { }
-            try { session.Gcm.Dispose(); } catch { }
-            try { session.Cts.Dispose(); } catch { }
-
-            CryptographicOperations.ZeroMemory(session.Key);
-            CryptographicOperations.ZeroMemory(session.Sid);
-
-            long rx = Interlocked.Read(ref session.PacketsRx);
-            long voice = Interlocked.Read(ref session.VoicePacketsRx);
-            long ka = Interlocked.Read(ref session.KeepalivePacketsRx);
-            long drop = Interlocked.Read(ref session.PacketsDropped)
-                      + Interlocked.Read(ref session.DecodeDropped)
-                      + session.Jitter.PacketsDropped;
-            long decoded = Interlocked.Read(ref session.DecodedFrames);
-            long nonSilent = Interlocked.Read(ref session.DecodedNonSilentFrames);
-            int peakAbs = Volatile.Read(ref session.DecodedPeakAbs);
-            int rmsAbs = Volatile.Read(ref session.DecodedRmsAbs);
-            float? maxRenderPeak = ReadNullablePeak(Volatile.Read(ref session.MaxRenderPeakBits));
-            float? maxCapturePeak = ReadNullablePeak(Volatile.Read(ref session.MaxCapturePeakBits));
-            bool hijacked;
-            lock (_lock) hijacked = session.DefaultCaptureHijacked;
-            DebugLogger.Log(
-                $"MicShare: stopped for {session.ClientId} ({reason}) — rx={rx} (voice={voice}, keepalive={ka}), " +
-                $"dropped={drop}, plc={session.Jitter.PlcFrames}, decoded={decoded} (nonSilent={nonSilent}), " +
-                $"peak={peakAbs} ({FormatPeakDbfs(peakAbs)}), rms={rmsAbs} ({FormatPeakDbfs(rmsAbs)}), " +
-                $"maxRenderPeak={FormatMeter(maxRenderPeak)}, maxCapturePeak={FormatMeter(maxCapturePeak)}, " +
-                $"defaultHijacked={hijacked}");
         }
 
         private void OnProcessExit(object? sender, EventArgs e)
