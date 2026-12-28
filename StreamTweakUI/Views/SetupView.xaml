@@ -401,13 +401,21 @@
                                         <TextBlock Text="Status" Style="{StaticResource ST_RowLabel}"/>
                                         <TextBlock Text="{x:Bind Clients.MicStatusDetailText, Mode=OneWay}" Style="{StaticResource ST_RowDescription}" TextWrapping="Wrap"/>
                                     </StackPanel>
-                                    <Border Grid.Column="1" CornerRadius="4" Padding="8,3" VerticalAlignment="Center" BorderThickness="1"
-                                            Background="{x:Bind Clients.MicStatusPillBgHex, Mode=OneWay, Converter={StaticResource HexToSolidColorBrushConverter}}"
-                                            BorderBrush="{x:Bind Clients.MicStatusPillBorderHex, Mode=OneWay, Converter={StaticResource HexToSolidColorBrushConverter}}">
-                                        <TextBlock Text="{x:Bind Clients.MicStatusPillText, Mode=OneWay}" FontFamily="{StaticResource DMSansSemiBold}"
-                                                   FontSize="12" FontWeight="SemiBold"
-                                                   Foreground="{x:Bind Clients.MicStatusPillColorHex, Mode=OneWay, Converter={StaticResource HexToSolidColorBrushConverter}}"/>
-                                    </Border>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                        <ProgressRing IsActive="{x:Bind Clients.IsSettingUpVirtualMic, Mode=OneWay}" Width="18" Height="18"
+                                                      Visibility="{x:Bind Clients.IsSettingUpVirtualMic, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                        <Button Content="Set up virtual mic" Style="{StaticResource ST_ButtonGreen}"
+                                                Click="SetupVirtualMic_Click"
+                                                IsEnabled="{x:Bind Clients.CanSetupVirtualMic, Mode=OneWay}"
+                                                Visibility="{x:Bind Clients.ShowSetupVirtualMicButton, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                        <Border CornerRadius="4" Padding="8,3" VerticalAlignment="Center" BorderThickness="1"
+                                                Background="{x:Bind Clients.MicStatusPillBgHex, Mode=OneWay, Converter={StaticResource HexToSolidColorBrushConverter}}"
+                                                BorderBrush="{x:Bind Clients.MicStatusPillBorderHex, Mode=OneWay, Converter={StaticResource HexToSolidColorBrushConverter}}">
+                                            <TextBlock Text="{x:Bind Clients.MicStatusPillText, Mode=OneWay}" FontFamily="{StaticResource DMSansSemiBold}"
+                                                       FontSize="12" FontWeight="SemiBold"
+                                                       Foreground="{x:Bind Clients.MicStatusPillColorHex, Mode=OneWay, Converter={StaticResource HexToSolidColorBrushConverter}}"/>
+                                        </Border>
+                                    </StackPanel>
                                 </Grid>
                             </Border>
                         </StackPanel>

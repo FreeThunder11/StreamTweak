@@ -204,6 +204,15 @@ namespace StreamTweak.Services
 
         public void RaiseMicStateChanged() => MicStateChanged?.Invoke();
 
+        // Shared across SetupView navigations so tab switches keep setup progress and reboot notices.
+        public bool IsSettingUpVirtualMic { get; set; }
+        public bool VirtualMicSetupRebootRequired { get; set; }
+        public string? VirtualMicSetupMessage { get; set; }
+
+        public event Action? VirtualMicSetupStateChanged;
+
+        public void RaiseVirtualMicSetupStateChanged() => VirtualMicSetupStateChanged?.Invoke();
+
         // ── Update availability (GitHub releases poll) ────────────────────────
         //
         // The update check used to live in HomeViewModel and only ran when the

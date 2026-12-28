@@ -14,6 +14,7 @@ namespace StreamTweak
     {
         IReadOnlyList<MicAudioEndpoint> ListRenderEndpoints();
         IReadOnlyList<MicAudioEndpoint> ListCaptureEndpoints();
+        int TryEnableDisabledVirtualMic();
         IDisposable? OpenRenderSink(MicAudioEndpoint endpoint, Func<Span<short>, bool> fillPcmFrame, Action<string> onFault);
         DefaultCaptureSnapshot? SwitchDefaultCaptureTo(string captureDeviceId);
         void RestoreDefaultCapture(DefaultCaptureSnapshot snapshot);
@@ -26,9 +27,14 @@ namespace StreamTweak
     /// </summary>
     public sealed class WasapiMicBackend : IMicAudioBackend
     {
+        internal const int PcmSampleRate = 48000;
+        internal const int PcmChannels = 1;
+        internal const int PcmFrameSamples = 960;
+
         private const int ERender = 0;
         private const int ECapture = 1;
         private const uint DeviceStateActive = 0x00000001;
+        private const uint DeviceStateDisabled = 0x00000002;
         private const uint ClsCtxAll = 0x00000017;
         private const uint StgmRead = 0;
 
@@ -52,13 +58,88 @@ namespace StreamTweak
             pid = 14,
         };
 
-        public IReadOnlyList<MicAudioEndpoint> ListRenderEndpoints() => ListEndpoints(ERender);
+        private readonly Action<string>? _log;
 
-        public IReadOnlyList<MicAudioEndpoint> ListCaptureEndpoints() => ListEndpoints(ECapture);
+        public WasapiMicBackend(Action<string>? log = null) => _log = log;
+
+        private void Log(string message) => _log?.Invoke(message);
+
+        public IReadOnlyList<MicAudioEndpoint> ListRenderEndpoints() => ListEndpoints(ERender, DeviceStateActive);
+
+        public IReadOnlyList<MicAudioEndpoint> ListCaptureEndpoints() => ListEndpoints(ECapture, DeviceStateActive);
+
+        internal static bool IsKnownVirtualMicEndpointName(string? name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return false;
+            return name.Contains("Steam Streaming Microphone", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("CABLE Input", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("CABLE Output", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static MicAudioEndpoint? FindKnownVirtualMicRenderEndpoint(IReadOnlyList<MicAudioEndpoint> renderEndpoints)
+        {
+            var steam = renderEndpoints.FirstOrDefault(e =>
+                e.Name.Contains("Steam Streaming Microphone", StringComparison.OrdinalIgnoreCase));
+            if (!string.IsNullOrEmpty(steam.Id)) return steam;
+
+            var cable = renderEndpoints.FirstOrDefault(e =>
+                e.Name.Contains("CABLE Input", StringComparison.OrdinalIgnoreCase));
+            return string.IsNullOrEmpty(cable.Id) ? null : cable;
+        }
+
+        public int TryEnableDisabledVirtualMic()
+        {
+            var candidates = new List<MicAudioEndpoint>();
+            var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var ep in ListEndpoints(ERender, DeviceStateDisabled))
+            {
+                if (IsKnownVirtualMicEndpointName(ep.Name) && seenIds.Add(ep.Id))
+                    candidates.Add(ep);
+            }
+            foreach (var ep in ListEndpoints(ECapture, DeviceStateDisabled))
+            {
+                if (IsKnownVirtualMicEndpointName(ep.Name) && seenIds.Add(ep.Id))
+                    candidates.Add(ep);
+            }
+
+            if (candidates.Count == 0) return 0;
+
+            int enabled = 0;
+            object? policyObj = null;
+            try
+            {
+                policyObj = CreateComInstance(ClsidCPolicyConfigClient);
+                if (policyObj is not IPolicyConfig policy) return 0;
+
+                foreach (var ep in candidates)
+                {
+                    int hr = policy.SetEndpointVisibility(ep.Id, 1);
+                    if (hr >= 0)
+                    {
+                        enabled++;
+                        Log($"MicShare: enabled disabled virtual endpoint '{ep.Name}'");
+                    }
+                    else
+                    {
+                        Log($"MicShare: SetEndpointVisibility failed for '{ep.Name}' (0x{hr:X8})");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"MicShare: TryEnableDisabledVirtualMic failed: {ex.Message}");
+            }
+            finally
+            {
+                ReleaseCom(policyObj);
+            }
+            return enabled;
+        }
 
         public IDisposable? OpenRenderSink(MicAudioEndpoint endpoint, Func<Span<short>, bool> fillPcmFrame, Action<string> onFault)
         {
-            var sink = new WasapiRenderSink(endpoint, fillPcmFrame, onFault);
+            var sink = new WasapiRenderSink(endpoint, fillPcmFrame, onFault, _log);
             if (!sink.Start())
             {
                 sink.Dispose();
@@ -97,16 +178,16 @@ namespace StreamTweak
 
                 if (hrConsole < 0 && hrMulti < 0 && hrComm < 0)
                 {
-                    DebugLogger.Log($"MicShare: SetDefaultEndpoint failed (0x{hrConsole:X8})");
+                    Log($"MicShare: SetDefaultEndpoint failed (0x{hrConsole:X8})");
                     return null;
                 }
 
-                DebugLogger.Log($"MicShare: default capture switched (console=0x{hrConsole:X8}, comm=0x{hrComm:X8})");
+                Log($"MicShare: default capture switched (console=0x{hrConsole:X8}, comm=0x{hrComm:X8})");
                 return new DefaultCaptureSnapshot(prevConsole, prevMultimedia, prevComm);
             }
             catch (Exception ex)
             {
-                DebugLogger.Log($"MicShare: SwitchDefaultCaptureTo failed: {ex.Message}");
+                Log($"MicShare: SwitchDefaultCaptureTo failed: {ex.Message}");
                 return null;
             }
             finally
@@ -131,11 +212,11 @@ namespace StreamTweak
                 if (!string.IsNullOrWhiteSpace(snapshot.CommunicationsId))
                     policy.SetDefaultEndpoint(snapshot.CommunicationsId, ERole.Communications);
 
-                DebugLogger.Log("MicShare: default capture restored");
+                Log("MicShare: default capture restored");
             }
             catch (Exception ex)
             {
-                DebugLogger.Log($"MicShare: RestoreDefaultCapture failed: {ex.Message}");
+                Log($"MicShare: RestoreDefaultCapture failed: {ex.Message}");
             }
             finally
             {
@@ -186,7 +267,7 @@ namespace StreamTweak
             return string.IsNullOrEmpty(sub.Id) ? null : sub;
         }
 
-        private static List<MicAudioEndpoint> ListEndpoints(int dataFlow)
+        private List<MicAudioEndpoint> ListEndpoints(int dataFlow, uint stateMask)
         {
             var result = new List<MicAudioEndpoint>();
             object? enumObj = null;
@@ -196,7 +277,7 @@ namespace StreamTweak
                 enumObj = CreateComInstance(ClsidMMDeviceEnumerator);
                 if (enumObj is not IMMDeviceEnumerator enumerator) return result;
 
-                int hr = enumerator.EnumAudioEndpoints(dataFlow, DeviceStateActive, out collection);
+                int hr = enumerator.EnumAudioEndpoints(dataFlow, stateMask, out collection);
                 if (hr < 0 || collection == null) return result;
 
                 if (collection.GetCount(out uint count) < 0) return result;
@@ -236,7 +317,7 @@ namespace StreamTweak
             }
             catch (Exception ex)
             {
-                DebugLogger.Log($"MicShare: ListEndpoints({dataFlow}) failed: {ex.Message}");
+                Log($"MicShare: ListEndpoints({dataFlow}, 0x{stateMask:X}) failed: {ex.Message}");
             }
             finally
             {
@@ -285,6 +366,7 @@ namespace StreamTweak
             private readonly MicAudioEndpoint _endpoint;
             private readonly Func<Span<short>, bool> _fillPcmFrame;
             private readonly Action<string> _onFault;
+            private readonly Action<string>? _log;
             private readonly ManualResetEvent _stopEvent = new(false);
             private readonly ManualResetEventSlim _initDone = new(false);
             private readonly Thread _thread;
@@ -293,11 +375,12 @@ namespace StreamTweak
             // Both Run() and Dispose() touch wait handles; the last one to finish disposes them.
             private int _handleUsers = 2;
 
-            public WasapiRenderSink(MicAudioEndpoint endpoint, Func<Span<short>, bool> fillPcmFrame, Action<string> onFault)
+            public WasapiRenderSink(MicAudioEndpoint endpoint, Func<Span<short>, bool> fillPcmFrame, Action<string> onFault, Action<string>? log)
             {
                 _endpoint = endpoint;
                 _fillPcmFrame = fillPcmFrame;
                 _onFault = onFault;
+                _log = log;
                 _thread = new Thread(Run)
                 {
                     IsBackground = true,
@@ -312,7 +395,7 @@ namespace StreamTweak
                 _thread.Start();
                 if (!_initDone.Wait(3000))
                 {
-                    DebugLogger.Log($"MicShare: WASAPI init timed out for '{_endpoint.Name}'");
+                    _log?.Invoke($"MicShare: WASAPI init timed out for '{_endpoint.Name}'");
                     return false;
                 }
                 return _initOk;
@@ -351,11 +434,11 @@ namespace StreamTweak
                     var fmt = new WaveFormatEx
                     {
                         wFormatTag = 1, // WAVE_FORMAT_PCM
-                        nChannels = MicShare.Channels,
-                        nSamplesPerSec = MicShare.SampleRate,
+                        nChannels = PcmChannels,
+                        nSamplesPerSec = PcmSampleRate,
                         wBitsPerSample = 16,
-                        nBlockAlign = (ushort)(MicShare.Channels * 2),
-                        nAvgBytesPerSec = MicShare.SampleRate * MicShare.Channels * 2,
+                        nBlockAlign = PcmChannels * 2,
+                        nAvgBytesPerSec = PcmSampleRate * PcmChannels * 2,
                         cbSize = 0,
                     };
                     fmtPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf<WaveFormatEx>());
@@ -419,7 +502,7 @@ namespace StreamTweak
                     _initOk = true;
                     _initDone.Set();
 
-                    short[] pcmBuf = new short[MicShare.FrameSamples];
+                    short[] pcmBuf = new short[PcmFrameSamples];
                     int pcmOffset = 0;
                     int pcmRemaining = 0;
                     bool pcmActive = false;
@@ -492,7 +575,7 @@ namespace StreamTweak
                 {
                     if (!_initOk)
                     {
-                        DebugLogger.Log($"MicShare: WASAPI render init failed for '{_endpoint.Name}': {ex.Message}");
+                        _log?.Invoke($"MicShare: WASAPI render init failed for '{_endpoint.Name}': {ex.Message}");
                     }
                     else
                     {
@@ -651,6 +734,7 @@ namespace StreamTweak
             [PreserveSig] int GetPropertyValue();
             [PreserveSig] int SetPropertyValue();
             [PreserveSig] int SetDefaultEndpoint([In, MarshalAs(UnmanagedType.LPWStr)] string wszDeviceId, [In, MarshalAs(UnmanagedType.U4)] ERole role);
+            [PreserveSig] int SetEndpointVisibility([In, MarshalAs(UnmanagedType.LPWStr)] string wszDeviceId, [In] int bVisible);
         }
     }
 }

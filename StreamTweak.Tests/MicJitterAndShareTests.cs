@@ -18,6 +18,9 @@ namespace StreamTweak.Tests
         {
             public List<MicAudioEndpoint> RenderEndpoints { get; set; } = new();
             public List<MicAudioEndpoint> CaptureEndpoints { get; set; } = new();
+            public List<MicAudioEndpoint> DisabledRenderEndpoints { get; set; } = new();
+            public List<MicAudioEndpoint> DisabledCaptureEndpoints { get; set; } = new();
+            public int TryEnableCalls { get; private set; }
             public string? CurrentDefaultCaptureId { get; set; } = "c-headset";
             public List<string> SwitchedTo { get; } = new();
             public List<DefaultCaptureSnapshot> Restored { get; } = new();
@@ -26,6 +29,26 @@ namespace StreamTweak.Tests
 
             public IReadOnlyList<MicAudioEndpoint> ListRenderEndpoints() => RenderEndpoints;
             public IReadOnlyList<MicAudioEndpoint> ListCaptureEndpoints() => CaptureEndpoints;
+
+            public int TryEnableDisabledVirtualMic()
+            {
+                TryEnableCalls++;
+                var rendersToEnable = DisabledRenderEndpoints.FindAll(ep => WasapiMicBackend.IsKnownVirtualMicEndpointName(ep.Name));
+                foreach (var ep in rendersToEnable)
+                {
+                    DisabledRenderEndpoints.Remove(ep);
+                    RenderEndpoints.Add(ep);
+                }
+
+                var capturesToEnable = DisabledCaptureEndpoints.FindAll(ep => WasapiMicBackend.IsKnownVirtualMicEndpointName(ep.Name));
+                foreach (var ep in capturesToEnable)
+                {
+                    DisabledCaptureEndpoints.Remove(ep);
+                    CaptureEndpoints.Add(ep);
+                }
+
+                return rendersToEnable.Count + capturesToEnable.Count;
+            }
 
             public IDisposable? OpenRenderSink(MicAudioEndpoint endpoint, Func<Span<short>, bool> fillPcmFrame, Action<string> onFault)
             {
@@ -401,6 +424,7 @@ namespace StreamTweak.Tests
             public IReadOnlyList<MicAudioEndpoint> ListRenderEndpoints() =>
                 new[] { new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)") };
             public IReadOnlyList<MicAudioEndpoint> ListCaptureEndpoints() => Array.Empty<MicAudioEndpoint>();
+            public int TryEnableDisabledVirtualMic() => 0;
             public IDisposable? OpenRenderSink(MicAudioEndpoint endpoint, Func<Span<short>, bool> fillPcmFrame, Action<string> onFault)
             {
                 Thread.Sleep(_delayMs);
@@ -532,6 +556,97 @@ namespace StreamTweak.Tests
 
                 Assert.False(mic.GetStatusSnapshot().Active);
                 Assert.Equal("c-headset", backend.CurrentDefaultCaptureId);
+            }
+            finally
+            {
+                MicShare.Enabled = prevEnabled;
+                MicShare.AutoSwitchDefaultMic = prevAuto;
+                MicShare.TargetDevice = prevTarget;
+            }
+        }
+
+        [Fact]
+        public void MicShare_HandleStart_AutoEnablesDisabledVirtualMic_AndIgnoresPhysicalDevices()
+        {
+            Assert.True(WasapiMicBackend.IsKnownVirtualMicEndpointName("Speakers (Steam Streaming Microphone)"));
+            Assert.True(WasapiMicBackend.IsKnownVirtualMicEndpointName("CABLE Input (VB-Audio Virtual Cable)"));
+            Assert.True(WasapiMicBackend.IsKnownVirtualMicEndpointName("CABLE Output (VB-Audio Virtual Cable)"));
+            Assert.False(WasapiMicBackend.IsKnownVirtualMicEndpointName("Realtek Speakers"));
+            Assert.False(WasapiMicBackend.IsKnownVirtualMicEndpointName("Microphone (USB Headset)"));
+
+            bool prevEnabled = MicShare.Enabled;
+            bool prevAuto = MicShare.AutoSwitchDefaultMic;
+            string prevTarget = MicShare.TargetDevice;
+
+            try
+            {
+                MicShare.Enabled = true;
+                MicShare.AutoSwitchDefaultMic = false;
+                MicShare.TargetDevice = "";
+
+                // Physical-only disabled device must never be enabled or selected.
+                var physicalBackend = new FakeMicAudioBackend
+                {
+                    DisabledRenderEndpoints = { new MicAudioEndpoint("r-realtek", "Realtek Speakers") },
+                };
+                using var physicalMic = new MicShare(physicalBackend, udpPort: 0, idleTimeoutMs: 5_000)
+                {
+                    IsStreamActiveProvider = () => true,
+                };
+                Assert.Contains("\"err\":\"no_virtual_mic\"", physicalMic.HandleStart("client-a", k => Convert.ToBase64String(k)));
+                Assert.Equal(1, physicalBackend.TryEnableCalls);
+                Assert.Single(physicalBackend.DisabledRenderEndpoints);
+
+                // Disabled Steam Streaming Microphone is enabled once and immediately used.
+                var backend = new FakeMicAudioBackend
+                {
+                    DisabledRenderEndpoints = { new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)") },
+                };
+                using var mic = new MicShare(backend, udpPort: 0, idleTimeoutMs: 5_000)
+                {
+                    IsStreamActiveProvider = () => true,
+                };
+                string startJson = mic.HandleStart("client-a", k => Convert.ToBase64String(k));
+                Assert.Contains("\"ok\":true", startJson);
+                Assert.Contains("Speakers (Steam Streaming Microphone)", startJson);
+                Assert.Equal(1, backend.TryEnableCalls);
+            }
+            finally
+            {
+                MicShare.Enabled = prevEnabled;
+                MicShare.AutoSwitchDefaultMic = prevAuto;
+                MicShare.TargetDevice = prevTarget;
+            }
+        }
+
+        [Fact]
+        public void MicShare_HandleStart_EnablesDisabledCaptureWhenRenderAlreadyActive()
+        {
+            bool prevEnabled = MicShare.Enabled;
+            bool prevAuto = MicShare.AutoSwitchDefaultMic;
+            string prevTarget = MicShare.TargetDevice;
+
+            try
+            {
+                MicShare.Enabled = true;
+                MicShare.AutoSwitchDefaultMic = true;
+                MicShare.TargetDevice = "";
+
+                var backend = new FakeMicAudioBackend
+                {
+                    RenderEndpoints = { new MicAudioEndpoint("r-cable", "CABLE Input (VB-Audio Virtual Cable)") },
+                    DisabledCaptureEndpoints = { new MicAudioEndpoint("c-cable", "CABLE Output (VB-Audio Virtual Cable)") },
+                };
+                using var mic = new MicShare(backend, udpPort: 0, idleTimeoutMs: 5_000)
+                {
+                    IsStreamActiveProvider = () => true,
+                };
+
+                string startJson = mic.HandleStart("client-a", k => Convert.ToBase64String(k));
+                Assert.Contains("\"ok\":true", startJson);
+                Assert.Equal(1, backend.TryEnableCalls);
+                Assert.Equal("c-cable", backend.CurrentDefaultCaptureId);
+                Assert.Empty(backend.DisabledCaptureEndpoints);
             }
             finally
             {

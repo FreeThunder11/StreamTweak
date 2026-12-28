@@ -230,10 +230,10 @@ namespace StreamTweak
     public sealed class MicShare : IDisposable
     {
         public const int DefaultPort = 47997;
-        public const int SampleRate = 48000;
-        public const int Channels = 1;
+        public const int SampleRate = WasapiMicBackend.PcmSampleRate;
+        public const int Channels = WasapiMicBackend.PcmChannels;
         public const int FrameMs = 20;
-        public const int FrameSamples = 960;
+        public const int FrameSamples = WasapiMicBackend.PcmFrameSamples;
         public const int DefaultJitterBufferMs = MicJitterBuffer.DefaultDelayMs;
         public const int DefaultIdleTimeoutMs = 15_000;
 
@@ -290,7 +290,7 @@ namespace StreamTweak
         /// <summary>Raised when a microphone session starts or stops.</summary>
         public event Action? StateChanged;
 
-        public MicShare() : this(new WasapiMicBackend(), DefaultPort, DefaultIdleTimeoutMs, 3_000) { }
+        public MicShare() : this(new WasapiMicBackend(DebugLogger.Log), DefaultPort, DefaultIdleTimeoutMs, 3_000) { }
 
         internal MicShare(IMicAudioBackend backend, int udpPort, int idleTimeoutMs)
             : this(backend, udpPort, idleTimeoutMs, Math.Min(3_000, idleTimeoutMs)) { }
@@ -322,13 +322,7 @@ namespace StreamTweak
                 if (!string.IsNullOrEmpty(sub.Id)) return sub;
             }
 
-            var steam = renderEndpoints.FirstOrDefault(e =>
-                e.Name.Contains("Steam Streaming Microphone", StringComparison.OrdinalIgnoreCase));
-            if (!string.IsNullOrEmpty(steam.Id)) return steam;
-
-            var cable = renderEndpoints.FirstOrDefault(e =>
-                e.Name.Contains("CABLE Input", StringComparison.OrdinalIgnoreCase));
-            return string.IsNullOrEmpty(cable.Id) ? null : cable;
+            return WasapiMicBackend.FindKnownVirtualMicRenderEndpoint(renderEndpoints);
         }
 
         public IReadOnlyList<string> ListRenderDeviceNames()
@@ -386,6 +380,29 @@ namespace StreamTweak
                 }
 
                 MicAudioEndpoint? endpoint = ResolveVirtualMicEndpoint(TargetDevice, _backend.ListRenderEndpoints());
+                bool needsCaptureEnable = endpoint != null
+                    && WasapiMicBackend.IsKnownVirtualMicEndpointName(endpoint.Value.Name)
+                    && WasapiMicBackend.FindPairedCaptureEndpoint(endpoint.Value.Name, _backend.ListCaptureEndpoints()) == null;
+                if (endpoint == null || needsCaptureEnable)
+                {
+                    int enabled = 0;
+                    try { enabled = _backend.TryEnableDisabledVirtualMic(); } catch { }
+                    if (enabled > 0)
+                    {
+                        for (int i = 0; i <= 5; i++)
+                        {
+                            if (i > 0) Thread.Sleep(100);
+                            if (endpoint == null)
+                                endpoint = ResolveVirtualMicEndpoint(TargetDevice, _backend.ListRenderEndpoints());
+                            if (endpoint != null
+                                && (!WasapiMicBackend.IsKnownVirtualMicEndpointName(endpoint.Value.Name)
+                                    || WasapiMicBackend.FindPairedCaptureEndpoint(endpoint.Value.Name, _backend.ListCaptureEndpoints()) != null))
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
                 if (endpoint == null)
                 {
                     reply = ErrorJson("no_virtual_mic");

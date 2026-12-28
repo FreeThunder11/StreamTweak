@@ -92,6 +92,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 WelcomeLabel1=Welcome to the StreamTweak Setup Wizard
 WelcomeLabel2=
 
+[Tasks]
+Name: "virtualmic"; Description: "Set up virtual microphone automatically (Steam Streaming Microphone or VB-CABLE)"; Flags: checkedonce
+
 [InstallDelete]
 ; 9.2.4: third-party DLLs no release ships any more. Inno never removes a file a new release
 ; leaves out, so on an upgrade these would stay in {app}, unsigned, unused and loaded by
@@ -192,6 +195,7 @@ begin
 end;
 
 var
+  VirtualMicNeedsRestart: Boolean;
   LogoImage: TBitmapImage;
   DevelopedByLabel: TNewStaticText;
   GitHubLinkLabel: TNewStaticText;
@@ -517,6 +521,13 @@ begin
     // made first would be theirs. Owned by administrators; SYSTEM and administrators full, users
     // read — as StreamLight's service logs.
     ForceDirectories(ExpandConstant('{commonappdata}\FoggyBytes\StreamTweak\logs'));
+    // Lock the parent folder non-recursively so non-admin users cannot rename StreamTweak,
+    // without touching sibling apps' own subdirectories under FoggyBytes.
+    Exec(ExpandConstant('{sys}\icacls.exe'), '"' + ExpandConstant('{commonappdata}\FoggyBytes') + '" /setowner *S-1-5-32-544 /C /Q',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\icacls.exe'), '"' + ExpandConstant('{commonappdata}\FoggyBytes') + '" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F' +
+      ' *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /C /Q',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec(ExpandConstant('{sys}\icacls.exe'), '"' + ExpandConstant('{commonappdata}\FoggyBytes\StreamTweak') + '" /setowner *S-1-5-32-544 /T /C /Q',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec(ExpandConstant('{sys}\icacls.exe'), '"' + ExpandConstant('{commonappdata}\FoggyBytes\StreamTweak') + '" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F' +
@@ -534,7 +545,27 @@ begin
     AddBridgeFirewallRule(AppDir + '\{#MyAppExeName}');
     RemoveMicFirewallRule;
     AddMicFirewallRule(AppDir + '\{#MyAppExeName}');
+
+    // Optional automatic virtual microphone setup (checked by default).
+    // Errors never fail the StreamTweak installation; exit code 3010 triggers NeedRestart.
+    if WizardIsTaskSelected('virtualmic') then
+    begin
+      if Exec(AppDir + '\{#ServiceExe}', '--provision-virtual-mic --allow-vbcable',
+        AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      begin
+        Log('Virtual mic provisioning exited with code ' + IntToStr(ResultCode));
+        if ResultCode = 3010 then
+          VirtualMicNeedsRestart := True;
+      end
+      else
+        Log('Virtual mic provisioning failed to launch: ' + SysErrorMessage(ResultCode));
+    end;
   end;
+end;
+
+function NeedRestart: Boolean;
+begin
+  Result := VirtualMicNeedsRestart;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -564,6 +595,7 @@ end;
 
 function InitializeSetup: Boolean;
 begin
+  VirtualMicNeedsRestart := False;
   // .NET 10 base runtime (Microsoft.NETCore.App) — WinUI 3 does not need Desktop runtime.
   // .NET 8 until 10.1.1; an old 8.0 runtime stays on the PC, shared with other apps.
   Dependency_AddDotNet100;

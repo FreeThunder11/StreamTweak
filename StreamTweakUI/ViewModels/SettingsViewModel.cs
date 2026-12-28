@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Reflection;
 using StreamTweak.Services;
@@ -295,12 +296,36 @@ namespace StreamTweak.ViewModels
             private set => SetProperty(ref _micStatusDetailText, value);
         }
 
+        public bool IsSettingUpVirtualMic => AppStateService.Instance.IsSettingUpVirtualMic;
+
+        private bool _showSetupVirtualMic;
+        public bool ShowSetupVirtualMicButton => _showSetupVirtualMic || IsSettingUpVirtualMic;
+        public bool CanSetupVirtualMic => !IsSettingUpVirtualMic;
+
+        private void SetShowSetupVirtualMic(bool show)
+        {
+            if (_showSetupVirtualMic == show) return;
+            _showSetupVirtualMic = show;
+            OnPropertyChanged(nameof(ShowSetupVirtualMicButton));
+        }
+
+        public void SyncVirtualMicSetupState()
+        {
+            OnPropertyChanged(nameof(IsSettingUpVirtualMic));
+            OnPropertyChanged(nameof(CanSetupVirtualMic));
+            OnPropertyChanged(nameof(ShowSetupVirtualMicButton));
+            RefreshMicStatus();
+        }
+
         private IReadOnlyList<string> _cachedMicRenderNames = Array.Empty<string>();
         private bool _micDevicesLoaded;
         private int _micRefreshGen;
 
-        public async Task RefreshMicDevicesAsync()
+        public async Task RefreshMicDevicesAsync(bool clearTransientMessage = false)
         {
+            if (clearTransientMessage)
+                AppStateService.Instance.VirtualMicSetupMessage = null;
+
             int gen = ++_micRefreshGen;
             var mic = AppStateService.Instance.MicShare;
             var names = mic == null
@@ -325,6 +350,82 @@ namespace StreamTweak.ViewModels
             RefreshMicStatus();
         }
 
+        public async Task SetupVirtualMicAsync()
+        {
+            var state = AppStateService.Instance;
+            if (state.IsSettingUpVirtualMic) return;
+
+            state.VirtualMicSetupMessage = null;
+            state.VirtualMicSetupRebootRequired = false;
+            state.IsSettingUpVirtualMic = true;
+            state.RaiseVirtualMicSetupStateChanged();
+
+            try
+            {
+                string serviceExe = Path.Combine(AppContext.BaseDirectory, "StreamTweakService.exe");
+                if (!File.Exists(serviceExe))
+                {
+                    state.VirtualMicSetupMessage = "StreamTweakService.exe was not found in the application folder.";
+                    return;
+                }
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = serviceExe,
+                    Arguments = "--provision-virtual-mic --allow-vbcable",
+                    WorkingDirectory = AppContext.BaseDirectory,
+                    UseShellExecute = true,
+                    Verb = "runas",
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                };
+
+                using var proc = await Task.Run(() => Process.Start(psi));
+                if (proc == null)
+                {
+                    state.VirtualMicSetupMessage = "Failed to start virtual microphone setup.";
+                    return;
+                }
+
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(150));
+                await proc.WaitForExitAsync(cts.Token);
+
+                int exitCode = proc.ExitCode;
+                if (exitCode == 3010)
+                {
+                    state.VirtualMicSetupRebootRequired = true;
+                }
+                else if (exitCode == 0)
+                {
+                    state.VirtualMicSetupMessage = "Setup finished, but no virtual microphone is active yet. Try restarting Windows.";
+                }
+                else if (exitCode == 2)
+                {
+                    state.VirtualMicSetupMessage = "No virtual microphone driver was installed.";
+                }
+                else
+                {
+                    state.VirtualMicSetupMessage = $"Virtual microphone setup failed (code {exitCode}). Check service.log for details.";
+                }
+            }
+            catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+            {
+                state.VirtualMicSetupMessage = "Setup cancelled (administrator permission required).";
+            }
+            catch (OperationCanceledException)
+            {
+                state.VirtualMicSetupMessage = "Virtual microphone setup timed out. Check service.log for details.";
+            }
+            catch (Exception ex)
+            {
+                state.VirtualMicSetupMessage = $"Virtual microphone setup failed: {ex.Message}";
+            }
+            finally
+            {
+                state.IsSettingUpVirtualMic = false;
+                state.RaiseVirtualMicSetupStateChanged();
+            }
+        }
+
         private void SetMicPill(string text, string colorHex, string bgHex, string borderHex, string detail)
         {
             MicStatusPillText = text;
@@ -336,9 +437,17 @@ namespace StreamTweak.ViewModels
 
         public void RefreshMicStatus()
         {
-            var mic = AppStateService.Instance.MicShare;
+            var state = AppStateService.Instance;
+            if (state.IsSettingUpVirtualMic)
+            {
+                SetMicPill("Setting up…", "#9E9E9E", "#1A9E9E9E", "#409E9E9E", "Setting up virtual microphone (Steam Streaming Microphone or VB-CABLE)…");
+                return;
+            }
+
+            var mic = state.MicShare;
             if (mic == null)
             {
+                SetShowSetupVirtualMic(false);
                 SetMicPill("Unavailable", "#9E9E9E", "#1A9E9E9E", "#409E9E9E", "Microphone passthrough service is not running.");
                 return;
             }
@@ -346,19 +455,22 @@ namespace StreamTweak.ViewModels
             var s = mic.GetStatusSnapshot();
             if (!s.Enabled)
             {
+                SetShowSetupVirtualMic(false);
                 SetMicPill("Disabled", "#9E9E9E", "#1A9E9E9E", "#409E9E9E", "Disabled. Approved clients cannot stream microphone audio to this host.");
                 return;
             }
 
             if (s.Active)
             {
-                string who = StripStreamLightPrefix(AppStateService.Instance.BridgeAuth?.GetClientName(s.ClientId) ?? s.ClientId);
+                SetShowSetupVirtualMic(false);
+                string who = StripStreamLightPrefix(state.BridgeAuth?.GetClientName(s.ClientId) ?? s.ClientId);
                 SetMicPill("Active", "#4ade80", "#214ade80", "#594ade80", $"Streaming from {who} → {s.DeviceName} · {s.PacketsRx} pkts (dropped {s.PacketsDropped}, PLC {s.PlcFrames})");
                 return;
             }
 
             if (!_micDevicesLoaded)
             {
+                SetShowSetupVirtualMic(false);
                 SetMicPill("Checking…", "#9E9E9E", "#1A9E9E9E", "#409E9E9E", "Checking virtual microphone devices…");
                 return;
             }
@@ -367,15 +479,24 @@ namespace StreamTweak.ViewModels
             string? resolved = MicShare.ResolveVirtualMicEndpoint(MicShare.TargetDevice, endpoints)?.Name;
             if (!string.IsNullOrEmpty(resolved))
             {
+                state.VirtualMicSetupRebootRequired = false;
+                state.VirtualMicSetupMessage = null;
+                SetShowSetupVirtualMic(false);
                 string target = MicShare.TargetDevice.Trim();
                 string detail = !string.IsNullOrEmpty(target) && !resolved.Contains(target, StringComparison.OrdinalIgnoreCase)
                     ? $"Ready: {resolved} (fallback; '{target}' not found) · UDP {s.Port}"
                     : $"Ready: {resolved} · UDP {s.Port}";
                 SetMicPill("Ready", "#4ade80", "#214ade80", "#594ade80", detail);
             }
+            else if (state.VirtualMicSetupRebootRequired)
+            {
+                SetShowSetupVirtualMic(false);
+                SetMicPill("Restart required", "#f59e0b", "#1Af59e0b", "#40f59e0b", "Restart Windows to finish virtual microphone setup.");
+            }
             else
             {
-                SetMicPill("No virtual mic", "#f59e0b", "#1Af59e0b", "#40f59e0b", "No virtual microphone found. Install Steam Streaming Microphone or VB-Cable.");
+                SetShowSetupVirtualMic(true);
+                SetMicPill("No virtual mic", "#f59e0b", "#1Af59e0b", "#40f59e0b", state.VirtualMicSetupMessage ?? "No virtual microphone found. Install Steam Streaming Microphone or VB-Cable.");
             }
         }
 
@@ -576,7 +697,7 @@ namespace StreamTweak.ViewModels
 
             // Bridge security state
             RefreshBridgeClients();
-            RefreshMicStatus();
+            SyncVirtualMicSetupState();
 
             // Streaming server info via LogParser
             try

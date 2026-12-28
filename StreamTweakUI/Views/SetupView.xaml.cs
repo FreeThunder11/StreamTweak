@@ -30,6 +30,7 @@ namespace StreamTweak.Views
         private bool _updatingToggles;
         private Action? _bridgeClientsHandler;
         private Action? _micStateHandler;
+        private Action? _micSetupStateHandler;
         private Microsoft.UI.Dispatching.DispatcherQueueTimer? _micPollTimer;
 
         public SetupView()
@@ -56,6 +57,13 @@ namespace StreamTweak.Views
             }
             _micStateHandler = () => DispatcherQueue.TryEnqueue(Clients.RefreshMicStatus);
             AppStateService.Instance.MicStateChanged += _micStateHandler;
+            _micSetupStateHandler = () => DispatcherQueue.TryEnqueue(() =>
+            {
+                Clients.SyncVirtualMicSetupState();
+                if (!AppStateService.Instance.IsSettingUpVirtualMic)
+                    _ = Clients.RefreshMicDevicesAsync(clearTransientMessage: false);
+            });
+            AppStateService.Instance.VirtualMicSetupStateChanged += _micSetupStateHandler;
             _micPollTimer = DispatcherQueue.CreateTimer();
             _micPollTimer.Interval = TimeSpan.FromSeconds(1);
             _micPollTimer.IsRepeating = true;
@@ -99,6 +107,9 @@ namespace StreamTweak.Views
             if (_micStateHandler != null)
                 AppStateService.Instance.MicStateChanged -= _micStateHandler;
             _micStateHandler = null;
+            if (_micSetupStateHandler != null)
+                AppStateService.Instance.VirtualMicSetupStateChanged -= _micSetupStateHandler;
+            _micSetupStateHandler = null;
             _micPollTimer?.Stop();
             _micPollTimer = null;
 
@@ -212,7 +223,10 @@ namespace StreamTweak.Views
         }
 
         private async void RefreshMicDevices_Click(object sender, RoutedEventArgs e)
-            => await Clients.RefreshMicDevicesAsync();
+            => await Clients.RefreshMicDevicesAsync(clearTransientMessage: true);
+
+        private async void SetupVirtualMic_Click(object sender, RoutedEventArgs e)
+            => await Clients.SetupVirtualMicAsync();
 
         // ── Spatial audio ────────────────────────────────────────────────────────
 
