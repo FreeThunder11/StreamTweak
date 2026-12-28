@@ -492,8 +492,7 @@ namespace StreamTweak
                 }
             }
 
-            if (notifyReplaced) StateChanged?.Invoke();
-            if (notifyChanged) StateChanged?.Invoke();
+            if (notifyReplaced || notifyChanged) StateChanged?.Invoke();
             return reply;
         }
 
