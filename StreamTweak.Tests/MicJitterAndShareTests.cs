@@ -18,7 +18,7 @@ namespace StreamTweak.Tests
         {
             public List<MicAudioEndpoint> RenderEndpoints { get; set; } = new();
             public List<MicAudioEndpoint> CaptureEndpoints { get; set; } = new();
-            public string? CurrentDefaultCaptureId { get; set; } = "cap-headset";
+            public string? CurrentDefaultCaptureId { get; set; } = "c-headset";
             public List<string> SwitchedTo { get; } = new();
             public List<DefaultCaptureSnapshot> Restored { get; } = new();
             public Func<Span<short>, bool>? ActiveFillCallback { get; private set; }
