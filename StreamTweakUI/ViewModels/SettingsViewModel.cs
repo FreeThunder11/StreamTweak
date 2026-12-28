@@ -214,6 +214,185 @@ namespace StreamTweak.ViewModels
             }
         }
 
+        // ── Microphone passthrough (Clients page) ─────────────────────────────
+
+        public const string AutoMicDeviceLabel = "Auto (Steam Streaming Microphone / CABLE Input)";
+
+        public bool ShareMicrophone
+        {
+            get => MicShare.Enabled;
+            set
+            {
+                if (MicShare.Enabled == value) return;
+                MicShare.Enabled = value;
+                ConfigService.Set("ShareMicrophone", value);
+                if (!value) AppStateService.Instance.MicShare?.StopSession("disabled by user");
+                OnPropertyChanged();
+                RefreshMicStatus();
+            }
+        }
+
+        public bool AutoSwitchDefaultMic
+        {
+            get => MicShare.AutoSwitchDefaultMic;
+            set
+            {
+                if (MicShare.AutoSwitchDefaultMic == value) return;
+                MicShare.AutoSwitchDefaultMic = value;
+                ConfigService.Set("MicAutoSwitchDefault", value);
+                OnPropertyChanged();
+            }
+        }
+
+        public ObservableCollection<string> MicDevices { get; } = new();
+
+        private string? _selectedMicDevice = AutoMicDeviceLabel;
+        public string? SelectedMicDevice
+        {
+            get => _selectedMicDevice;
+            set
+            {
+                if (string.IsNullOrEmpty(value) || !SetProperty(ref _selectedMicDevice, value)) return;
+                string stored = value == AutoMicDeviceLabel ? "" : value;
+                MicShare.TargetDevice = stored;
+                ConfigService.Set("MicTargetDevice", stored);
+                RefreshMicStatus();
+            }
+        }
+
+        private string _micStatusPillText = "Ready";
+        public string MicStatusPillText
+        {
+            get => _micStatusPillText;
+            private set => SetProperty(ref _micStatusPillText, value);
+        }
+
+        private string _micStatusPillColorHex = "#9E9E9E";
+        public string MicStatusPillColorHex
+        {
+            get => _micStatusPillColorHex;
+            private set => SetProperty(ref _micStatusPillColorHex, value);
+        }
+
+        private string _micStatusPillBgHex = "#1A9E9E9E";
+        public string MicStatusPillBgHex
+        {
+            get => _micStatusPillBgHex;
+            private set => SetProperty(ref _micStatusPillBgHex, value);
+        }
+
+        private string _micStatusPillBorderHex = "#409E9E9E";
+        public string MicStatusPillBorderHex
+        {
+            get => _micStatusPillBorderHex;
+            private set => SetProperty(ref _micStatusPillBorderHex, value);
+        }
+
+        private string _micStatusDetailText = "Checking virtual microphone devices…";
+        public string MicStatusDetailText
+        {
+            get => _micStatusDetailText;
+            private set => SetProperty(ref _micStatusDetailText, value);
+        }
+
+        private IReadOnlyList<string> _cachedMicRenderNames = Array.Empty<string>();
+        private bool _micDevicesLoaded;
+        private int _micRefreshGen;
+
+        public async Task RefreshMicDevicesAsync()
+        {
+            int gen = ++_micRefreshGen;
+            var mic = AppStateService.Instance.MicShare;
+            var names = mic == null
+                ? (IReadOnlyList<string>)Array.Empty<string>()
+                : await Task.Run(() => mic.ListRenderDeviceNames());
+
+            if (gen != _micRefreshGen) return;
+
+            _cachedMicRenderNames = names;
+            _micDevicesLoaded = true;
+            MicDevices.Clear();
+            MicDevices.Add(AutoMicDeviceLabel);
+            foreach (var name in names)
+                MicDevices.Add(name);
+
+            string saved = MicShare.TargetDevice;
+            if (!string.IsNullOrWhiteSpace(saved) && !MicDevices.Contains(saved))
+                MicDevices.Add(saved);
+
+            _selectedMicDevice = string.IsNullOrWhiteSpace(saved) ? AutoMicDeviceLabel : saved;
+            OnPropertyChanged(nameof(SelectedMicDevice));
+            RefreshMicStatus();
+        }
+
+        public void RefreshMicStatus()
+        {
+            var mic = AppStateService.Instance.MicShare;
+            if (mic == null)
+            {
+                MicStatusPillText = "Unavailable";
+                MicStatusPillColorHex = "#9E9E9E";
+                MicStatusPillBgHex = "#1A9E9E9E";
+                MicStatusPillBorderHex = "#409E9E9E";
+                MicStatusDetailText = "Microphone passthrough service is not running.";
+                return;
+            }
+
+            var s = mic.GetStatusSnapshot();
+            if (!s.Enabled)
+            {
+                MicStatusPillText = "Disabled";
+                MicStatusPillColorHex = "#9E9E9E";
+                MicStatusPillBgHex = "#1A9E9E9E";
+                MicStatusPillBorderHex = "#409E9E9E";
+                MicStatusDetailText = "Disabled. Approved clients cannot stream microphone audio to this host.";
+                return;
+            }
+
+            if (s.Active)
+            {
+                string who = StripStreamLightPrefix(AppStateService.Instance.BridgeAuth?.GetClientName(s.ClientId) ?? s.ClientId);
+                MicStatusPillText = "Active";
+                MicStatusPillColorHex = "#4ade80";
+                MicStatusPillBgHex = "#214ade80";
+                MicStatusPillBorderHex = "#594ade80";
+                MicStatusDetailText = $"Streaming from {who} → {s.DeviceName} · {s.PacketsRx} pkts (dropped {s.PacketsDropped}, PLC {s.PlcFrames})";
+                return;
+            }
+
+            if (!_micDevicesLoaded)
+            {
+                MicStatusPillText = "Checking…";
+                MicStatusPillColorHex = "#9E9E9E";
+                MicStatusPillBgHex = "#1A9E9E9E";
+                MicStatusPillBorderHex = "#409E9E9E";
+                MicStatusDetailText = "Checking virtual microphone devices…";
+                return;
+            }
+
+            var endpoints = _cachedMicRenderNames.Select(n => new MicAudioEndpoint(n, n)).ToList();
+            string? resolved = MicShare.ResolveVirtualMicEndpoint(MicShare.TargetDevice, endpoints)?.Name;
+            if (!string.IsNullOrEmpty(resolved))
+            {
+                MicStatusPillText = "Ready";
+                MicStatusPillColorHex = "#4ade80";
+                MicStatusPillBgHex = "#214ade80";
+                MicStatusPillBorderHex = "#594ade80";
+                string target = MicShare.TargetDevice.Trim();
+                MicStatusDetailText = !string.IsNullOrEmpty(target) && !resolved.Contains(target, StringComparison.OrdinalIgnoreCase)
+                    ? $"Ready: {resolved} (fallback; '{target}' not found) · UDP {s.Port}"
+                    : $"Ready: {resolved} · UDP {s.Port}";
+            }
+            else
+            {
+                MicStatusPillText = "No virtual mic";
+                MicStatusPillColorHex = "#f59e0b";
+                MicStatusPillBgHex = "#1Af59e0b";
+                MicStatusPillBorderHex = "#40f59e0b";
+                MicStatusDetailText = "No virtual microphone found. Install Steam Streaming Microphone or VB-Cable.";
+            }
+        }
+
         // ── Debug mode ────────────────────────────────────────────────────────
 
         private bool _isDebugModeActive;
@@ -411,6 +590,7 @@ namespace StreamTweak.ViewModels
 
             // Bridge security state
             RefreshBridgeClients();
+            RefreshMicStatus();
 
             // Streaming server info via LogParser
             try

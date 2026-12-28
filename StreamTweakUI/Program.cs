@@ -36,6 +36,12 @@ namespace StreamTweak
             // On unless the user turned it off: the client side starts off (§79.6).
             ClipboardShare.Enabled = Services.ConfigService.GetBool("ShareClipboard", true);
 
+            // Microphone passthrough: host defaults on, client starts off.
+            MicShare.Enabled              = Services.ConfigService.GetBool("ShareMicrophone", true);
+            MicShare.AutoSwitchDefaultMic = Services.ConfigService.GetBool("MicAutoSwitchDefault", true);
+            MicShare.TargetDevice         = Services.ConfigService.Get("MicTargetDevice", "");
+            MicShare.JitterBufferMs       = Services.ConfigService.GetInt("MicJitterBufferMs", MicShare.DefaultJitterBufferMs);
+
             ApplyXamlPerformanceOptIns();
 
             // COM wrappers, Application.Start, the dispatcher's SynchronizationContext and

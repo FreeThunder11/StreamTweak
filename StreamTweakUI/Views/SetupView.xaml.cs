@@ -29,6 +29,8 @@ namespace StreamTweak.Views
         // Guard: true while we programmatically set the audio toggles.
         private bool _updatingToggles;
         private Action? _bridgeClientsHandler;
+        private Action? _micStateHandler;
+        private Microsoft.UI.Dispatching.DispatcherQueueTimer? _micPollTimer;
 
         public SetupView()
         {
@@ -45,12 +47,28 @@ namespace StreamTweak.Views
             base.OnNavigatedTo(e);
 
             Clients.Load();
+            _ = Clients.RefreshMicDevicesAsync();
             var auth = AppStateService.Instance.BridgeAuth;
             if (auth != null)
             {
                 _bridgeClientsHandler = () => DispatcherQueue.TryEnqueue(Clients.RefreshBridgeClients);
                 auth.ClientsChanged += _bridgeClientsHandler;
             }
+            _micStateHandler = () => DispatcherQueue.TryEnqueue(Clients.RefreshMicStatus);
+            AppStateService.Instance.MicStateChanged += _micStateHandler;
+            _micPollTimer = DispatcherQueue.CreateTimer();
+            _micPollTimer.Interval = TimeSpan.FromSeconds(1);
+            _micPollTimer.IsRepeating = true;
+            _micPollTimer.Tick += (_, _) =>
+            {
+                if (AppStateService.Instance.IsMainWindowVisible
+                    && PanelClients.Visibility == Visibility.Visible
+                    && AppStateService.Instance.MicShare?.GetStatusSnapshot().Active == true)
+                {
+                    Clients.RefreshMicStatus();
+                }
+            };
+            _micPollTimer.Start();
 
             _ = Net.InitializeAsync();
             Net.StartSpeedRefresh();
@@ -78,6 +96,11 @@ namespace StreamTweak.Views
             if (auth != null && _bridgeClientsHandler != null)
                 auth.ClientsChanged -= _bridgeClientsHandler;
             _bridgeClientsHandler = null;
+            if (_micStateHandler != null)
+                AppStateService.Instance.MicStateChanged -= _micStateHandler;
+            _micStateHandler = null;
+            _micPollTimer?.Stop();
+            _micPollTimer = null;
 
             Net.StopSpeedRefresh();
             Net.Unsubscribe();
@@ -187,6 +210,9 @@ namespace StreamTweak.Views
             if (sender is FrameworkElement fe && fe.Tag is string uid)
                 Clients.RevokeBridgeClient(uid);
         }
+
+        private async void RefreshMicDevices_Click(object sender, RoutedEventArgs e)
+            => await Clients.RefreshMicDevicesAsync();
 
         // ── Spatial audio ────────────────────────────────────────────────────────
 

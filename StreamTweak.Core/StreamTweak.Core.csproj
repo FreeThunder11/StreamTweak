@@ -20,10 +20,18 @@
     <PackageReference Include="Microsoft.Management.Infrastructure" Version="3.0.0" />
     <!-- PDH PerformanceCounter per HostMetricsCollector -->
     <PackageReference Include="System.Diagnostics.PerformanceCounter" Version="10.0.14" />
+    <!-- Pure managed C# Opus decoder for microphone passthrough (no native DLLs). -->
+    <PackageReference Include="Concentus" Version="2.2.2" />
     <!-- No SQLite package since 9.2.4: the GOG reader uses Windows' own winsqlite3.dll
          (WinSqlite.cs). Microsoft.Data.Sqlite brought SQLitePCLRaw and e_sqlite3.dll, four
          files published unsigned (§92.16) — and with them went the SQLitePCLRaw 3.0.3 pin
          that closed CVE-2025-6965: Windows Update now services the engine. -->
+  </ItemGroup>
+
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
+      <_Parameter1>StreamTweak.Tests</_Parameter1>
+    </AssemblyAttribute>
   </ItemGroup>
 
   <ItemGroup>

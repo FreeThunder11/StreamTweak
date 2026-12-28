@@ -12,6 +12,9 @@
 ; The TCP bridge StreamLight talks to (StreamTweakBridge.Port). Keep the two in step.
 #define BridgePort "47998"
 #define BridgeRuleName "StreamTweak Bridge"
+; Encrypted microphone passthrough UDP port (MicShare.DefaultPort). Keep the two in step.
+#define MicPort "47997"
+#define MicRuleName "StreamTweak Mic Passthrough"
 
 #include "CodeDependencies.iss"
 
@@ -395,6 +398,25 @@ begin
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
+procedure RemoveMicFirewallRule;
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall delete rule name="{#MicRuleName}"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure AddMicFirewallRule(const ExePath: String);
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\netsh.exe'),
+    'advfirewall firewall add rule name="{#MicRuleName}" dir=in action=allow' +
+    ' program="' + ExePath + '" protocol=UDP localport={#MicPort} profile=any enable=yes' +
+    ' description="Lets StreamLight send encrypted microphone audio to StreamTweak on this host."',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 // 10.2.1: a StreamTweak older than 10.2.1 never answers Restart Manager's request to close
 // (it lives in the tray), so CloseApplications=force waited out Restart Manager's timeout
 // before ending it — tens of seconds on the first update to 10.2.1, measured on 07/11/2026
@@ -510,6 +532,8 @@ begin
     RemoveBridgeFirewallRule;
     RemoveBridgeBlockRules(AppDir + '\{#MyAppExeName}');
     AddBridgeFirewallRule(AppDir + '\{#MyAppExeName}');
+    RemoveMicFirewallRule;
+    AddMicFirewallRule(AppDir + '\{#MyAppExeName}');
   end;
 end;
 
@@ -528,6 +552,7 @@ begin
     Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "StreamTweak Startup" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     // ...and the bridge's firewall rule (9.2.1), which would otherwise outlive the exe.
     RemoveBridgeFirewallRule;
+    RemoveMicFirewallRule;
     // ...and the service's settings and log (10.3.0): the Xbox controller switches in HKLM and
     // %ProgramData%\FoggyBytes\StreamTweak. FoggyBytes itself goes only if StreamLight left nothing.
     RegDeleteKeyIncludingSubkeys(HKLM, 'SOFTWARE\FoggyBytes\StreamTweak');

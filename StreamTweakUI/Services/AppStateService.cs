@@ -196,6 +196,14 @@ namespace StreamTweak.Services
         // through this instance.
         public StreamTweak.BridgeAuthService? BridgeAuth { get; set; }
 
+        /// <summary>Encrypted microphone passthrough host service (Clients page status &amp; controls).</summary>
+        public StreamTweak.MicShare? MicShare { get; set; }
+
+        /// <summary>Raised on the UI thread when microphone passthrough state changes.</summary>
+        public event Action? MicStateChanged;
+
+        public void RaiseMicStateChanged() => MicStateChanged?.Invoke();
+
         // ── Update availability (GitHub releases poll) ────────────────────────
         //
         // The update check used to live in HomeViewModel and only ran when the

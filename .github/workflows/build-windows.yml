@@ -115,6 +115,12 @@ jobs:
             if (-not (Test-Path $exe)) { throw "$exe is missing: Installer.iss would ship without it" }
           }
 
+      - name: Run unit tests (StreamTweak.Tests)
+        shell: pwsh
+        run: |
+          dotnet test StreamTweak.Tests/StreamTweak.Tests.csproj -c Release -p:Platform=x64 --verbosity normal
+          if ($LASTEXITCODE -ne 0) { throw "dotnet test failed ($LASTEXITCODE)" }
+
       - name: Build installer (Installer.iss)
         if: env.SIGNPATH_ENABLED != 'true'
         shell: pwsh
@@ -277,6 +283,8 @@ jobs:
           }
           New-Item -ItemType Directory -Force Output\symbols | Out-Null
           Get-ChildItem $env:UI_BIN, $env:SERVICE_BIN -Filter 'StreamTweak*.pdb' | Copy-Item -Destination Output\symbols
+          $nativeOpus = Get-ChildItem $app -Recurse -Include 'opus.dll', 'libopus*.dll'
+          if ($nativeOpus) { throw "Unexpected native Opus DLL(s) in output: $($nativeOpus.Name -join ', ')" }
 
       - name: Summary
         shell: pwsh

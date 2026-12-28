@@ -59,6 +59,9 @@ namespace StreamTweak
         // switch (Clients page) decides whether it answers.
         private readonly ClipboardShare _clipboardShare = new();
 
+        // Encrypted microphone passthrough (UDP 47997). Always created; MicShare.Enabled gates it.
+        private readonly MicShare _micShare = new();
+
         // Watches for the launched game's window so the client can hold its launch curtain up
         // until the game is on screen instead of dropping the user into a reconfiguring desktop.
         private readonly LaunchWatcher _launchWatcher = new();
@@ -217,6 +220,13 @@ namespace StreamTweak
             _bridge.AuthService = bridgeAuth;
             _bridge.RequireAuth = true;
             _bridge.Clipboard   = _clipboardShare;
+            _micShare.IsStreamActiveProvider = () =>
+                _isDebugModeActive
+                || (SessionLogger.ActiveSessionId != null && (_linkSpeed == null || _linkSpeed.SessionActive))
+                || LogParser.HasActiveStreamSockets();
+            _micShare.StateChanged += () => _dispatcher.TryEnqueue(() => AppStateService.Instance.RaiseMicStateChanged());
+            AppStateService.Instance.MicShare = _micShare;
+            _bridge.Mic = _micShare;
             bridgeAuth.ApprovalRequested += client =>
                 _dispatcher.TryEnqueue(() => MainWindow?.ShowBridgeApproval(client));
 
@@ -516,6 +526,7 @@ namespace StreamTweak
                     // shell, so a toast would race it. DebugLogger is the trace.
                     DebugLogger.Log($"[Bridge] {(installUpdates ? "SHUTDOWN_UPDATE" : "SHUTDOWN")} requested by approved client — powering off host");
 
+                    _micShare.StopSession("host shutdown");
                     EndSessionForPowerAction("Host Shutdown");
                     ShutdownHost(installUpdates);
                 }
@@ -542,6 +553,7 @@ namespace StreamTweak
                 try
                 {
                     DebugLogger.Log($"[Bridge] POWER {mode}{(installUpdates ? " + updates" : "")} requested by approved client");
+                    _micShare.StopSession("host power action");
                     switch (mode)
                     {
                         case HostPowerCapabilities.Shutdown:
@@ -591,7 +603,11 @@ namespace StreamTweak
             DebugLogger.Log($"[Power] {what}: link switched {_linkSpeed?.IsSwitched}, "
                           + $"link state {_linkSpeed?.State}, {_linkSpeed?.CurrentMbps} Mbps, "
                           + $"session active {_isAutoSessionActive}");
-            if (what == "Suspend") return;
+            if (what == "Suspend")
+            {
+                _micShare.StopSession("host suspend");
+                return;
+            }
             // The adapter is usually still down at the resume notification: log it again once
             // it has had time to renegotiate.
             _ = Task.Run(async () =>
@@ -707,6 +723,7 @@ namespace StreamTweak
             catch { }
             // After the bridge: no CLIPSET can arrive while a password we hold is being cleared.
             try { _clipboardShare.Dispose(); } catch { }
+            try { _micShare.Dispose(); } catch { }
             _traySpeedTimer?.Stop();
             _traySpeedTimer = null;
             _metricsCollector.Dispose();
@@ -727,6 +744,7 @@ namespace StreamTweak
 
         private void OnSystemSessionEnding(object sender, Microsoft.Win32.SessionEndingEventArgs e)
         {
+            try { _micShare.StopSession("host shutdown"); } catch { }
             if (_isAutoSessionActive)
             {
                 // Collect detected games BEFORE ending the session — mirrors HandleAutoStreamStop.

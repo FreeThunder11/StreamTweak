@@ -341,6 +341,78 @@
                                    Style="{StaticResource ST9_Body}"/>
                     </Border>
                 </StackPanel>
+
+                <StackPanel Spacing="8">
+                    <StackPanel Orientation="Horizontal" Spacing="7">
+                        <TextBlock Text="MICROPHONE" Style="{StaticResource ST_SectionLabel}" VerticalAlignment="Center"/>
+                        <ctrl:InfoHint Term="Microphone passthrough" Tip="Encrypted Opus voice audio from an approved StreamLight client over UDP 47997 into a virtual microphone on this host."/>
+                    </StackPanel>
+                    <Border Style="{StaticResource ST8_GroupCard}">
+                        <StackPanel>
+                            <Border Style="{StaticResource ST8_Row}">
+                                <Grid>
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center" Margin="0,0,16,0">
+                                        <TextBlock Text="Share microphone from StreamLight" Style="{StaticResource ST_RowLabel}"/>
+                                        <TextBlock Text="Approved devices while streaming. Client-side passthrough starts off."
+                                                   Style="{StaticResource ST_RowDescription}" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                    <ToggleSwitch Grid.Column="1" Style="{StaticResource ST_Toggle}" VerticalAlignment="Center"
+                                                  AutomationProperties.Name="Share microphone from StreamLight"
+                                                  IsOn="{x:Bind Clients.ShareMicrophone, Mode=TwoWay}"/>
+                                </Grid>
+                            </Border>
+                            <Border Style="{StaticResource ST8_Row}">
+                                <Grid>
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center" Margin="0,0,16,0">
+                                        <TextBlock Text="Auto-switch default microphone" Style="{StaticResource ST_RowLabel}"/>
+                                        <TextBlock Text="Switches Windows default input (Console, Multimedia and Communications) during mic sessions and restores it afterwards."
+                                                   Style="{StaticResource ST_RowDescription}" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                    <ToggleSwitch Grid.Column="1" Style="{StaticResource ST_Toggle}" VerticalAlignment="Center"
+                                                  AutomationProperties.Name="Auto-switch default microphone"
+                                                  IsOn="{x:Bind Clients.AutoSwitchDefaultMic, Mode=TwoWay}"/>
+                                </Grid>
+                            </Border>
+                            <Border Style="{StaticResource ST8_Row}">
+                                <Grid>
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center" Margin="0,0,16,0">
+                                        <TextBlock Text="Virtual microphone device" Style="{StaticResource ST_RowLabel}"/>
+                                        <TextBlock Text="Playback endpoint receiving decoded voice audio. Auto tries Steam Streaming Microphone, then CABLE Input."
+                                                   Style="{StaticResource ST_RowDescription}" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                    <ComboBox Grid.Column="1" MinWidth="260" MaxWidth="360" VerticalAlignment="Center"
+                                              AutomationProperties.Name="Virtual microphone device"
+                                              ItemsSource="{x:Bind Clients.MicDevices, Mode=OneWay}"
+                                              SelectedItem="{x:Bind Clients.SelectedMicDevice, Mode=TwoWay}"/>
+                                    <Button Grid.Column="2" Style="{StaticResource ST_ButtonGhost}" Width="32" Height="32" Padding="0" Margin="8,0,0,0"
+                                            VerticalAlignment="Center" Click="RefreshMicDevices_Click"
+                                            ToolTipService.ToolTip="Refresh audio devices" AutomationProperties.Name="Refresh audio devices">
+                                        <FontIcon FontFamily="{StaticResource SymbolThemeFontFamily}" FontSize="13" Glyph="&#xE72C;"/>
+                                    </Button>
+                                </Grid>
+                            </Border>
+                            <Border Style="{StaticResource ST8_Row}" BorderThickness="0">
+                                <Grid>
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center" Margin="0,0,16,0">
+                                        <TextBlock Text="Status" Style="{StaticResource ST_RowLabel}"/>
+                                        <TextBlock Text="{x:Bind Clients.MicStatusDetailText, Mode=OneWay}" Style="{StaticResource ST_RowDescription}" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                    <Border Grid.Column="1" CornerRadius="4" Padding="8,3" VerticalAlignment="Center" BorderThickness="1"
+                                            Background="{x:Bind Clients.MicStatusPillBgHex, Mode=OneWay, Converter={StaticResource HexToSolidColorBrushConverter}}"
+                                            BorderBrush="{x:Bind Clients.MicStatusPillBorderHex, Mode=OneWay, Converter={StaticResource HexToSolidColorBrushConverter}}">
+                                        <TextBlock Text="{x:Bind Clients.MicStatusPillText, Mode=OneWay}" FontFamily="{StaticResource DMSansSemiBold}"
+                                                   FontSize="12" FontWeight="SemiBold"
+                                                   Foreground="{x:Bind Clients.MicStatusPillColorHex, Mode=OneWay, Converter={StaticResource HexToSolidColorBrushConverter}}"/>
+                                    </Border>
+                                </Grid>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
             </StackPanel>
 
             <!-- ═══ SPATIAL AUDIO ═══════════════════════════════════════════════ -->

@@ -610,6 +610,8 @@ namespace StreamTweak
                 if (_isDebugModeActive) return;
                 if (!_isAutoSessionActive) return;
 
+                _micShare.StopSession("stream ended");
+
                 // The link goes back on its own: LinkSpeedManager arms a grace period so a
                 // client reconnecting within a minute doesn't pay for a second renegotiation.
                 _linkSpeed?.OnSessionEnded();
@@ -805,6 +807,7 @@ namespace StreamTweak
             if (!_isDebugModeActive) return;
             try
             {
+                _micShare.StopSession("debug stopped");
                 if (_isAudioMonitorEnabled)
                     _dolbyMonitor.OnStreamingStopped();
 
