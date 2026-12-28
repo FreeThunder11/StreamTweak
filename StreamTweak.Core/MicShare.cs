@@ -249,7 +249,7 @@ namespace StreamTweak
         bool SonarRunning = false)
     {
         public bool ClientSilenceWarning =>
-            Active && VoicePacketsRx > MicShare.SilenceWarningMinVoicePackets && DecodedPeakAbs < MicShare.SilencePeakThreshold;
+            Active && VoicePacketsRx > MicShare.SilenceWarningMinVoicePackets && DecodedFrames >= 50 && DecodedPeakAbs < MicShare.SilencePeakThreshold;
         public double? DecodedPeakDbfs => DecodedPeakAbs > 0 ? MicShare.PeakAbsToDbfs(DecodedPeakAbs) : null;
         public double? DecodedRmsDbfs => DecodedRmsAbs > 0 ? MicShare.PeakAbsToDbfs(DecodedRmsAbs) : null;
     }
@@ -297,7 +297,6 @@ namespace StreamTweak
             public required string RenderDeviceId;
             public required string DeviceName;
             public string CaptureDeviceId = "";
-            public string CaptureDeviceName = "";
             public string ExpectedCaptureId = "";
             public string ExpectedCaptureName = "";
             public required int Port;
@@ -382,7 +381,7 @@ namespace StreamTweak
             IReadOnlyList<MicAudioEndpoint> renderEndpoints)
             => ResolveVirtualMicEndpoint(preferredDevice, renderEndpoints, captureEndpoints: null);
 
-        internal static MicAudioEndpoint? ResolveVirtualMicEndpoint(
+        public static MicAudioEndpoint? ResolveVirtualMicEndpoint(
             string? preferredDevice,
             IReadOnlyList<MicAudioEndpoint> renderEndpoints,
             IReadOnlyList<MicAudioEndpoint>? captureEndpoints)
@@ -406,6 +405,9 @@ namespace StreamTweak
 
         public IReadOnlyList<string> ListRenderDeviceNames()
             => _backend.ListRenderEndpoints().Select(e => e.Name).ToList();
+
+        public IReadOnlyList<string> ListCaptureDeviceNames()
+            => _backend.ListCaptureEndpoints().Select(e => e.Name).ToList();
 
         public SteamMicConfigState? InspectSteamMicConfig()
             => _backend.InspectSteamStreamingMicrophone();
@@ -724,7 +726,6 @@ namespace StreamTweak
                     RenderDeviceId = endpoint.Id,
                     DeviceName = endpoint.Name,
                     CaptureDeviceId = pairedCapture?.Id ?? "",
-                    CaptureDeviceName = pairedCapture?.Name ?? "",
                     Port = boundPort,
                     Key = key,
                     Sid = sid,
@@ -800,14 +801,10 @@ namespace StreamTweak
                 {
                     if (pairedCapture != null)
                     {
-                        lock (_lock)
-                        {
-                            if (ReferenceEquals(_active, created) && Volatile.Read(ref created.Stopped) == 0)
-                            {
-                                created.ExpectedCaptureId = pairedCapture.Value.Id;
-                                created.ExpectedCaptureName = pairedCapture.Value.Name;
-                            }
-                        }
+                        bool alreadyDefault = prevDefault.Console != null
+                            && string.Equals(prevDefault.Console.Value.Id, pairedCapture.Value.Id, StringComparison.OrdinalIgnoreCase)
+                            && (prevDefault.Communications == null
+                                || string.Equals(prevDefault.Communications.Value.Id, pairedCapture.Value.Id, StringComparison.OrdinalIgnoreCase));
 
                         var snapshot = _backend.SwitchDefaultCaptureTo(pairedCapture.Value.Id);
                         if (snapshot != null)
@@ -817,7 +814,11 @@ namespace StreamTweak
                             {
                                 restoreNow = !ReferenceEquals(_active, created) || Volatile.Read(ref created.Stopped) != 0;
                                 if (!restoreNow)
+                                {
                                     created.SavedDefaultCapture = snapshot;
+                                    created.ExpectedCaptureId = pairedCapture.Value.Id;
+                                    created.ExpectedCaptureName = pairedCapture.Value.Name;
+                                }
                             }
                             if (restoreNow)
                                 _backend.RestoreDefaultCapture(snapshot);
@@ -826,6 +827,17 @@ namespace StreamTweak
                         }
                         else
                         {
+                            if (alreadyDefault)
+                            {
+                                lock (_lock)
+                                {
+                                    if (ReferenceEquals(_active, created) && Volatile.Read(ref created.Stopped) == 0)
+                                    {
+                                        created.ExpectedCaptureId = pairedCapture.Value.Id;
+                                        created.ExpectedCaptureName = pairedCapture.Value.Name;
+                                    }
+                                }
+                            }
                             activeEvent = "Active: default mic unchanged";
                         }
                     }
@@ -905,8 +917,13 @@ namespace StreamTweak
                 if (_active != null && string.Equals(_active.ClientId, clientId, StringComparison.OrdinalIgnoreCase))
                     toStop = _active;
             }
-            if (toStop != null && TearDown(toStop, "MICEND"))
-                StateChanged?.Invoke();
+            if (toStop != null)
+            {
+                if (TearDown(toStop, "MICEND"))
+                    StateChanged?.Invoke();
+                else
+                    toStop.TearDownDone.Wait(2000);
+            }
             return "{\"v\":1,\"ok\":true}";
         }
 

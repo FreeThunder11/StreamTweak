@@ -523,11 +523,14 @@ namespace StreamTweak
         public static bool IsVbCableRenderName(string? name) =>
             !string.IsNullOrWhiteSpace(name) && name.Contains("CABLE Input", StringComparison.OrdinalIgnoreCase);
 
-        internal static bool IsVbCableCaptureName(string? name) =>
+        public static bool IsVbCableCaptureName(string? name) =>
             !string.IsNullOrWhiteSpace(name) && name.Contains("CABLE Output", StringComparison.OrdinalIgnoreCase);
 
         internal static bool IsKnownVirtualMicPair(string? renderName, string? captureName) =>
-            IsKnownVirtualMicEndpointName(renderName) && IsKnownVirtualMicEndpointName(captureName);
+            !string.IsNullOrWhiteSpace(renderName) && !string.IsNullOrWhiteSpace(captureName) &&
+            ((renderName.Contains("Steam Streaming Microphone", StringComparison.OrdinalIgnoreCase) &&
+              captureName.Contains("Steam Streaming Microphone", StringComparison.OrdinalIgnoreCase))
+             || (IsVbCableRenderName(renderName) && IsVbCableCaptureName(captureName)));
 
         internal static bool ShouldRaiseRenderScalar(float scalar) =>
             float.IsFinite(scalar) && scalar < RenderMinScalar;
@@ -1235,29 +1238,8 @@ namespace StreamTweak
                     if (hr < 0 || renderDev == null)
                         throw new COMException($"Render GetDevice failed (0x{hr:X8})", hr);
 
-                    var fbFmt = new WaveFormatEx
-                    {
-                        wFormatTag = PcmFormatConverter.WaveFormatPcm,
-                        nChannels = PcmChannels,
-                        nSamplesPerSec = PcmSampleRate,
-                        wBitsPerSample = 16,
-                        nBlockAlign = PcmChannels * 2,
-                        nAvgBytesPerSec = PcmSampleRate * PcmChannels * 2,
-                        cbSize = 0,
-                    };
-                    fallbackFmtPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf<WaveFormatEx>());
-                    Marshal.StructureToPtr(fbFmt, fallbackFmtPtr, fDeleteOld: false);
-
-                    var fbParsed = new ParsedWaveFormat(
-                        PcmSampleFormat.Int16,
-                        PcmChannels,
-                        PcmSampleRate,
-                        16,
-                        16,
-                        PcmChannels * 2,
-                        0,
-                        PcmFormatConverter.WaveFormatPcm,
-                        Guid.Empty);
+                    ParsedWaveFormat fbParsed;
+                    (fallbackFmtPtr, fbParsed) = AllocFallbackMono16Format();
                     uint fbFlags = AudClntStreamFlagsAutoConvertPcm | AudClntStreamFlagsSrcDefaultQuality;
 
                     // Open capture first so it never misses the start of the test tone.
@@ -1637,14 +1619,14 @@ namespace StreamTweak
             {
                 var steam = captureEndpoints.FirstOrDefault(d =>
                     d.Name.Contains("Steam Streaming Microphone", StringComparison.OrdinalIgnoreCase));
-                if (!string.IsNullOrEmpty(steam.Id)) return steam;
+                return string.IsNullOrEmpty(steam.Id) ? null : steam;
             }
 
             if (renderName.Contains("CABLE Input", StringComparison.OrdinalIgnoreCase))
             {
                 var cable = captureEndpoints.FirstOrDefault(d =>
                     d.Name.Contains("CABLE Output", StringComparison.OrdinalIgnoreCase));
-                if (!string.IsNullOrEmpty(cable.Id)) return cable;
+                return string.IsNullOrEmpty(cable.Id) ? null : cable;
             }
 
             int inputIdx = renderName.IndexOf("Input", StringComparison.OrdinalIgnoreCase);
@@ -1945,6 +1927,33 @@ namespace StreamTweak
             }
         }
 
+        private static (IntPtr FmtPtr, ParsedWaveFormat Parsed) AllocFallbackMono16Format()
+        {
+            var fmt = new WaveFormatEx
+            {
+                wFormatTag = PcmFormatConverter.WaveFormatPcm,
+                nChannels = PcmChannels,
+                nSamplesPerSec = PcmSampleRate,
+                wBitsPerSample = 16,
+                nBlockAlign = PcmChannels * 2,
+                nAvgBytesPerSec = PcmSampleRate * PcmChannels * 2,
+                cbSize = 0,
+            };
+            IntPtr ptr = Marshal.AllocCoTaskMem(Marshal.SizeOf<WaveFormatEx>());
+            Marshal.StructureToPtr(fmt, ptr, fDeleteOld: false);
+            var parsed = new ParsedWaveFormat(
+                PcmSampleFormat.Int16,
+                PcmChannels,
+                PcmSampleRate,
+                16,
+                16,
+                PcmChannels * 2,
+                0,
+                PcmFormatConverter.WaveFormatPcm,
+                Guid.Empty);
+            return (ptr, parsed);
+        }
+
         private static string GetEndpointFriendlyName(IMMDeviceEnumerator enumerator, string? deviceId)
         {
             if (string.IsNullOrWhiteSpace(deviceId)) return "none";
@@ -2193,19 +2202,7 @@ namespace StreamTweak
 
                     if (!initialized)
                     {
-                        var fmt = new WaveFormatEx
-                        {
-                            wFormatTag = PcmFormatConverter.WaveFormatPcm,
-                            nChannels = PcmChannels,
-                            nSamplesPerSec = PcmSampleRate,
-                            wBitsPerSample = 16,
-                            nBlockAlign = PcmChannels * 2,
-                            nAvgBytesPerSec = PcmSampleRate * PcmChannels * 2,
-                            cbSize = 0,
-                        };
-                        fallbackFmtPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf<WaveFormatEx>());
-                        Marshal.StructureToPtr(fmt, fallbackFmtPtr, fDeleteOld: false);
-
+                        (fallbackFmtPtr, activeFormat) = AllocFallbackMono16Format();
                         uint fbFlags = AudClntStreamFlagsAutoConvertPcm | AudClntStreamFlagsSrcDefaultQuality;
                         if (!TryInitEventOrPoll(fallbackFmtPtr, fbFlags, "AUTOCONVERTPCM", out eventDriven, out lastHr))
                         {
@@ -2213,17 +2210,6 @@ namespace StreamTweak
                                 $"IAudioClient.Initialize failed (0x{lastHr:X8}; mix={mixFmt.Channels}ch {mixFmt.SampleRate}Hz {mixFmt.BitsPerSample}-bit)",
                                 lastHr);
                         }
-
-                        activeFormat = new ParsedWaveFormat(
-                            PcmSampleFormat.Int16,
-                            PcmChannels,
-                            PcmSampleRate,
-                            16,
-                            16,
-                            PcmChannels * 2,
-                            0,
-                            PcmFormatConverter.WaveFormatPcm,
-                            Guid.Empty);
                     }
 
                     if (IsKnownVirtualMicEndpointName(_endpoint.Name))

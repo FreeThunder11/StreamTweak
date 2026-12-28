@@ -400,6 +400,7 @@ namespace StreamTweak.ViewModels
         }
 
         private IReadOnlyList<string> _cachedMicRenderNames = Array.Empty<string>();
+        private IReadOnlyList<string> _cachedMicCaptureNames = Array.Empty<string>();
         private SteamMicConfigState? _cachedSteamMicConfig;
         private bool _micDevicesLoaded;
         private int _micRefreshGen;
@@ -411,24 +412,29 @@ namespace StreamTweak.ViewModels
 
             int gen = ++_micRefreshGen;
             var mic = AppStateService.Instance.MicShare;
-            var (names, steamCfg) = mic == null
-                ? ((IReadOnlyList<string>)Array.Empty<string>(), (SteamMicConfigState?)null)
-                : await Task.Run(() => (mic.ListRenderDeviceNames(), mic.InspectSteamMicConfig()));
+            var (names, captureNames, steamCfg) = mic == null
+                ? ((IReadOnlyList<string>)Array.Empty<string>(), (IReadOnlyList<string>)Array.Empty<string>(), (SteamMicConfigState?)null)
+                : await Task.Run(() => (mic.ListRenderDeviceNames(), mic.ListCaptureDeviceNames(), mic.InspectSteamMicConfig()));
 
             if (gen != _micRefreshGen) return;
 
             _cachedMicRenderNames = names;
+            _cachedMicCaptureNames = captureNames;
             _cachedSteamMicConfig = steamCfg;
             _micDevicesLoaded = true;
+
+            var renderEps = names.Select(n => new MicAudioEndpoint(n, n)).ToList();
+            var captureEps = captureNames.Select(n => new MicAudioEndpoint(n, n)).ToList();
+            bool hasPairedVbCable = names.Any(n =>
+                WasapiMicBackend.IsVbCableRenderName(n) &&
+                WasapiMicBackend.FindPairedCaptureEndpoint(n, captureEps) != null);
 
             var state = AppStateService.Instance;
             if (state.VirtualMicSetupRebootRequired)
             {
                 bool rebootSatisfied = state.VirtualMicSetupRebootForVbCable
-                    ? names.Any(WasapiMicBackend.IsVbCableRenderName)
-                    : !string.IsNullOrEmpty(MicShare.ResolveVirtualMicEndpoint(
-                        MicShare.TargetDevice,
-                        names.Select(n => new MicAudioEndpoint(n, n)).ToList())?.Name);
+                    ? hasPairedVbCable
+                    : !string.IsNullOrEmpty(MicShare.ResolveVirtualMicEndpoint(MicShare.TargetDevice, renderEps, captureEps)?.Name);
                 if (rebootSatisfied)
                 {
                     state.VirtualMicSetupRebootRequired = false;
@@ -445,7 +451,9 @@ namespace StreamTweak.ViewModels
                 if (state.SelectVbCableAfterSetup)
                 {
                     state.SelectVbCableAfterSetup = false;
-                    string? cableName = names.FirstOrDefault(WasapiMicBackend.IsVbCableRenderName);
+                    string? cableName = names.FirstOrDefault(n =>
+                        WasapiMicBackend.IsVbCableRenderName(n) &&
+                        WasapiMicBackend.FindPairedCaptureEndpoint(n, captureEps) != null);
                     if (!string.IsNullOrEmpty(cableName))
                     {
                         MicShare.TargetDevice = cableName;
@@ -455,13 +463,12 @@ namespace StreamTweak.ViewModels
                     }
                     else if (forcedVbCable)
                     {
-                        state.VirtualMicSetupMessage = "VB-CABLE setup finished, but CABLE Input is not active yet. Try restarting Windows.";
+                        state.VirtualMicSetupMessage = "VB-CABLE setup finished, but CABLE Input/Output is not active yet. Try restarting Windows.";
                     }
                 }
                 else
                 {
-                    var eps = names.Select(n => new MicAudioEndpoint(n, n)).ToList();
-                    string? resName = MicShare.ResolveVirtualMicEndpoint(MicShare.TargetDevice, eps)?.Name;
+                    string? resName = MicShare.ResolveVirtualMicEndpoint(MicShare.TargetDevice, renderEps, captureEps)?.Name;
                     bool steamNeedsSetup = !string.IsNullOrEmpty(resName)
                         && resName.Contains("Steam Streaming Microphone", StringComparison.OrdinalIgnoreCase)
                         && (steamCfg == null || steamCfg.NeedsConfiguration);
@@ -662,18 +669,25 @@ namespace StreamTweak.ViewModels
                 ? mic.GetStatusSnapshot()
                 : new MicStatusSnapshot(false, false, "", "", MicShare.DefaultPort, 0, 0, 0);
 
-            var endpoints = _cachedMicRenderNames.Select(n => new MicAudioEndpoint(n, n)).ToList();
+            var renderEps = _cachedMicRenderNames.Select(n => new MicAudioEndpoint(n, n)).ToList();
+            var captureEps = _cachedMicCaptureNames.Select(n => new MicAudioEndpoint(n, n)).ToList();
+            string? pairedResolved = _micDevicesLoaded
+                ? MicShare.ResolveVirtualMicEndpoint(MicShare.TargetDevice, renderEps, captureEps)?.Name
+                : null;
             string? resolved = _micDevicesLoaded
-                ? MicShare.ResolveVirtualMicEndpoint(MicShare.TargetDevice, endpoints)?.Name
+                ? (pairedResolved ?? MicShare.ResolveVirtualMicEndpoint(MicShare.TargetDevice, renderEps)?.Name)
                 : null;
             bool isKnownVirtual = WasapiMicBackend.IsKnownVirtualMicEndpointName(resolved);
+            bool hasPairedCapture = !string.IsNullOrEmpty(resolved)
+                && WasapiMicBackend.FindPairedCaptureEndpoint(resolved, captureEps) != null;
 
             CanTestMicLoopback = mic != null
                 && !s.Active
                 && !state.IsSettingUpVirtualMic
                 && !state.IsTestingMicLoopback
                 && _micDevicesLoaded
-                && isKnownVirtual;
+                && isKnownVirtual
+                && hasPairedCapture;
             TestLoopbackTooltip = state.IsSettingUpVirtualMic
                 ? "Setting up virtual microphone…"
                 : state.IsTestingMicLoopback
@@ -684,7 +698,9 @@ namespace StreamTweak.ViewModels
                             ? "Checking virtual microphone devices…"
                             : !isKnownVirtual
                                 ? "Available only for Steam Streaming Microphone or VB-CABLE (blocked for physical speakers)"
-                                : "Plays a 300 ms 1 kHz tone inside the virtual microphone to check loopback";
+                                : !hasPairedCapture
+                                    ? "Paired capture microphone is missing or disabled"
+                                    : "Plays a 300 ms 1 kHz tone inside the virtual microphone to check loopback";
 
             var testRes = state.LastLoopbackTestResult;
             if (state.IsTestingMicLoopback)
@@ -801,6 +817,15 @@ namespace StreamTweak.ViewModels
 
             if (!string.IsNullOrEmpty(resolved))
             {
+                if (isKnownVirtual && !hasPairedCapture)
+                {
+                    SetShowSetupVirtualMic(true);
+                    string detail = state.VirtualMicSetupMessage
+                        ?? $"{resolved} needs setup (capture endpoint missing or disabled){diagSuffix}";
+                    SetMicPill("Needs setup", "#f59e0b", "#1Af59e0b", "#40f59e0b", detail);
+                    return;
+                }
+
                 if (resolved.Contains("Steam Streaming Microphone", StringComparison.OrdinalIgnoreCase)
                     && (_cachedSteamMicConfig == null || _cachedSteamMicConfig.NeedsConfiguration))
                 {

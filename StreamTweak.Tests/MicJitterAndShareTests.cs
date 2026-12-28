@@ -280,6 +280,16 @@ namespace StreamTweak.Tests
 
             Assert.Equal("c-steam", WasapiMicBackend.FindPairedCaptureEndpoint("Speakers (Steam Streaming Microphone)", captures)?.Id);
             Assert.Equal("c-cable", WasapiMicBackend.FindPairedCaptureEndpoint("CABLE Input (VB-Audio Virtual Cable)", captures)?.Id);
+
+            // Missing virtual capture must NOT fall back to physical microphones containing generic words.
+            var physicalOnly = new List<MicAudioEndpoint>
+            {
+                new("c-phys-mic", "Microphone"),
+                new("c-phys-audio", "Audio"),
+                new("c-phys-input", "Input"),
+            };
+            Assert.Null(WasapiMicBackend.FindPairedCaptureEndpoint("Speakers (Steam Streaming Microphone)", physicalOnly));
+            Assert.Null(WasapiMicBackend.FindPairedCaptureEndpoint("CABLE Input (VB-Audio Virtual Cable)", physicalOnly));
         }
 
         [Fact]
@@ -1082,6 +1092,21 @@ namespace StreamTweak.Tests
                 Assert.True(silentSnap.DecodedFrames >= 100);
                 Assert.True(silentSnap.DecodedPeakAbs < MicShare.SilencePeakThreshold);
                 Assert.True(silentSnap.ClientSilenceWarning);
+
+                // Before enough frames are decoded, silence warning must stay off even with >100 voice packets.
+                var undecodedSnap = new MicStatusSnapshot(
+                    Enabled: true,
+                    Active: true,
+                    ClientId: "client-a",
+                    DeviceName: "Speakers (Steam Streaming Microphone)",
+                    Port: 47997,
+                    PacketsRx: 120,
+                    PacketsDropped: 0,
+                    PlcFrames: 0,
+                    VoicePacketsRx: 120,
+                    DecodedFrames: 0,
+                    DecodedPeakAbs: 0);
+                Assert.False(undecodedSnap.ClientSilenceWarning);
 
                 using (var stDoc = JsonDocument.Parse(mic.HandleStatus()))
                 {

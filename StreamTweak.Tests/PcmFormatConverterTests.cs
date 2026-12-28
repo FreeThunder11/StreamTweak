@@ -286,6 +286,19 @@ namespace StreamTweak.Tests
 
             var loopRes = backend.RunLoopbackTest(speakers, headset);
             Assert.Equal(LoopbackTestStatus.RejectedNonVirtual, loopRes.Status);
+
+            // Cross-driver and reversed virtual pairs must be rejected before touching COM.
+            var steamRender = new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)");
+            var steamCapture = new MicAudioEndpoint("c-steam", "Microphone (Steam Streaming Microphone)");
+            var cableRender = new MicAudioEndpoint("r-cable", "CABLE Input (VB-Audio Virtual Cable)");
+            var cableCapture = new MicAudioEndpoint("c-cable", "CABLE Output (VB-Audio Virtual Cable)");
+
+            Assert.True(WasapiMicBackend.IsKnownVirtualMicPair(steamRender.Name, steamCapture.Name));
+            Assert.True(WasapiMicBackend.IsKnownVirtualMicPair(cableRender.Name, cableCapture.Name));
+            Assert.False(WasapiMicBackend.IsKnownVirtualMicPair(steamRender.Name, cableCapture.Name));
+            Assert.False(WasapiMicBackend.IsKnownVirtualMicPair(cableCapture.Name, cableRender.Name));
+            Assert.Equal(LoopbackTestStatus.RejectedNonVirtual, backend.RunLoopbackTest(steamRender, cableCapture).Status);
+            Assert.Equal(LoopbackTestStatus.RejectedNonVirtual, backend.RunLoopbackTest(cableCapture, cableRender).Status);
         }
 
         private static byte[] BuildWaveFormatEx(ushort tag, ushort channels, uint rate, ushort bits)
