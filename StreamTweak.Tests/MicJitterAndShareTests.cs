@@ -90,6 +90,63 @@ namespace StreamTweak.Tests
                 return false;
             }
 
+            public List<(MicAudioEndpoint Render, MicAudioEndpoint? Capture)> EnsureLevelsCalls { get; } = new();
+            public DefaultCaptureState? ForcedDefaultCaptureState { get; set; }
+            public bool SonarRunning { get; set; }
+            public float? RenderPeakValue { get; set; } = 0.0f;
+            public float? CapturePeakValue { get; set; } = 0.0f;
+            public int LoopbackCalls { get; private set; }
+            public LoopbackTestResult? NextLoopbackResult { get; set; }
+
+            public VirtualMicVolumeReport EnsureVirtualMicLevels(MicAudioEndpoint renderEndpoint, MicAudioEndpoint? captureEndpoint)
+            {
+                EnsureLevelsCalls.Add((renderEndpoint, captureEndpoint));
+                bool skipped = !WasapiMicBackend.IsKnownVirtualMicEndpointName(renderEndpoint.Name);
+                return new VirtualMicVolumeReport(
+                    skipped,
+                    new AudioVolumeLevel(false, 1.0f, 0.0f),
+                    new AudioVolumeLevel(false, 1.0f, 0.0f),
+                    captureEndpoint != null ? new AudioVolumeLevel(false, 1.0f, 0.0f) : null,
+                    captureEndpoint != null ? new AudioVolumeLevel(false, 1.0f, 0.0f) : null);
+            }
+
+            public EndpointDiagnosticSnapshot? InspectEndpoint(string deviceId)
+            {
+                var ep = RenderEndpoints.Find(e => e.Id == deviceId);
+                if (string.IsNullOrEmpty(ep.Id)) ep = CaptureEndpoints.Find(e => e.Id == deviceId);
+                return string.IsNullOrEmpty(ep.Id)
+                    ? null
+                    : new EndpointDiagnosticSnapshot(ep.Id, ep.Name, new AudioEndpointFormat(2, 48000, 32, true, 0x3), false, new AudioVolumeLevel(false, 1.0f, 0.0f));
+            }
+
+            public float? ReadEndpointPeak(string deviceId) =>
+                RenderEndpoints.Exists(e => e.Id == deviceId) ? RenderPeakValue : CapturePeakValue;
+
+            public DefaultCaptureState GetDefaultCaptureState()
+            {
+                if (ForcedDefaultCaptureState.HasValue) return ForcedDefaultCaptureState.Value;
+                if (string.IsNullOrEmpty(CurrentDefaultCaptureId)) return default;
+                var ep = CaptureEndpoints.Find(e => e.Id == CurrentDefaultCaptureId);
+                string name = string.IsNullOrEmpty(ep.Id) ? CurrentDefaultCaptureId : ep.Name;
+                var def = new MicAudioEndpoint(CurrentDefaultCaptureId, name);
+                return new DefaultCaptureState(def, def);
+            }
+
+            public bool IsSonarRunning() => SonarRunning;
+
+            public LoopbackTestResult RunLoopbackTest(MicAudioEndpoint renderEndpoint, MicAudioEndpoint captureEndpoint)
+            {
+                LoopbackCalls++;
+                return NextLoopbackResult ?? new LoopbackTestResult(
+                    LoopbackTestStatus.Passed,
+                    renderEndpoint.Name,
+                    captureEndpoint.Name,
+                    0.25f,
+                    -12.0,
+                    14400,
+                    "Loopback OK (-12.0 dB)");
+            }
+
             public DefaultCaptureSnapshot? SwitchDefaultCaptureTo(string captureDeviceId)
             {
                 if (string.Equals(CurrentDefaultCaptureId, captureDeviceId, StringComparison.OrdinalIgnoreCase))
@@ -478,6 +535,14 @@ namespace StreamTweak.Tests
                 error = "";
                 return false;
             }
+            public VirtualMicVolumeReport EnsureVirtualMicLevels(MicAudioEndpoint renderEndpoint, MicAudioEndpoint? captureEndpoint) =>
+                new(false, default, default, null, null);
+            public EndpointDiagnosticSnapshot? InspectEndpoint(string deviceId) => null;
+            public float? ReadEndpointPeak(string deviceId) => null;
+            public DefaultCaptureState GetDefaultCaptureState() => default;
+            public bool IsSonarRunning() => false;
+            public LoopbackTestResult RunLoopbackTest(MicAudioEndpoint renderEndpoint, MicAudioEndpoint captureEndpoint) =>
+                new(LoopbackTestStatus.Failed, renderEndpoint.Name, captureEndpoint.Name, 0f, null, 0, "not supported");
             public DefaultCaptureSnapshot? SwitchDefaultCaptureTo(string captureDeviceId) => null;
             public void RestoreDefaultCapture(DefaultCaptureSnapshot snapshot) { }
             private sealed class NoopSink : IDisposable { public void Dispose() { } }
@@ -878,6 +943,329 @@ namespace StreamTweak.Tests
                 Assert.Equal(1, backend.SinkDisposeCount);
                 Assert.Contains("0x88890004", mic.GetStatusSnapshot().LastEvent);
                 Assert.Contains("sink_init_failed", mic.GetStatusSnapshot().LastError);
+            }
+            finally
+            {
+                MicShare.Enabled = prevEnabled;
+                MicShare.AutoSwitchDefaultMic = prevAuto;
+                MicShare.TargetDevice = prevTarget;
+            }
+        }
+
+        [Fact]
+        public void MicShare_HandleStart_AutoUnmutesVirtualMicOnly_NeverTouchesPhysicalSpeakers()
+        {
+            bool prevEnabled = MicShare.Enabled;
+            bool prevAuto = MicShare.AutoSwitchDefaultMic;
+            string prevTarget = MicShare.TargetDevice;
+
+            try
+            {
+                MicShare.Enabled = true;
+                MicShare.AutoSwitchDefaultMic = true;
+
+                // Known virtual mic calls EnsureVirtualMicLevels with both render and paired capture.
+                MicShare.TargetDevice = "";
+                var virtualBackend = new FakeMicAudioBackend
+                {
+                    RenderEndpoints = { new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)") },
+                    CaptureEndpoints = { new MicAudioEndpoint("c-steam", "Microphone (Steam Streaming Microphone)") },
+                };
+                using (var mic = new MicShare(virtualBackend, udpPort: 0, idleTimeoutMs: 5_000) { IsStreamActiveProvider = () => true })
+                {
+                    Assert.Contains("\"ok\":true", mic.HandleStart("client-a", k => Convert.ToBase64String(k)));
+                    Assert.Single(virtualBackend.EnsureLevelsCalls);
+                    Assert.Equal("r-steam", virtualBackend.EnsureLevelsCalls[0].Render.Id);
+                    Assert.Equal("c-steam", virtualBackend.EnsureLevelsCalls[0].Capture?.Id);
+                    mic.HandleEnd("client-a");
+                }
+
+                // Explicit physical speakers must never trigger EnsureVirtualMicLevels.
+                MicShare.TargetDevice = "Realtek Speakers";
+                var physicalBackend = new FakeMicAudioBackend
+                {
+                    RenderEndpoints = { new MicAudioEndpoint("r-realtek", "Realtek Speakers") },
+                    CaptureEndpoints = { new MicAudioEndpoint("c-headset", "Microphone (USB Headset)") },
+                };
+                using (var mic = new MicShare(physicalBackend, udpPort: 0, idleTimeoutMs: 5_000) { IsStreamActiveProvider = () => true })
+                {
+                    Assert.Contains("\"ok\":true", mic.HandleStart("client-a", k => Convert.ToBase64String(k)));
+                    Assert.Empty(physicalBackend.EnsureLevelsCalls);
+                    mic.HandleEnd("client-a");
+                }
+            }
+            finally
+            {
+                MicShare.Enabled = prevEnabled;
+                MicShare.AutoSwitchDefaultMic = prevAuto;
+                MicShare.TargetDevice = prevTarget;
+            }
+        }
+
+        [Fact]
+        public async Task MicShare_PeakRmsAndSilenceDetection_CountsVoiceKeepaliveAndTriggersWarning()
+        {
+            bool prevEnabled = MicShare.Enabled;
+            bool prevAuto = MicShare.AutoSwitchDefaultMic;
+            string prevTarget = MicShare.TargetDevice;
+            int prevJitter = MicShare.JitterBufferMs;
+
+            try
+            {
+                MicShare.Enabled = true;
+                MicShare.AutoSwitchDefaultMic = false;
+                MicShare.TargetDevice = "";
+                MicShare.JitterBufferMs = 40;
+
+                var backend = new FakeMicAudioBackend
+                {
+                    RenderEndpoints = { new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)") },
+                    CaptureEndpoints = { new MicAudioEndpoint("c-steam", "Microphone (Steam Streaming Microphone)") },
+                };
+                using var mic = new MicShare(backend, udpPort: 0, idleTimeoutMs: 10_000)
+                {
+                    IsStreamActiveProvider = () => true,
+                };
+
+                byte[]? key = null;
+                string startJson = mic.HandleStart("client-a", k =>
+                {
+                    key = (byte[])k.Clone();
+                    return Convert.ToBase64String(k);
+                });
+                using var startDoc = JsonDocument.Parse(startJson);
+                int port = startDoc.RootElement.GetProperty("port").GetInt32();
+                byte[] sid = Convert.FromHexString(startDoc.RootElement.GetProperty("sid").GetString()!);
+
+                OpusCodecFactory.AttemptToUseNativeLibrary = false;
+                using IOpusEncoder enc = OpusCodecFactory.CreateEncoder(MicShare.SampleRate, MicShare.Channels, OpusApplication.OPUS_APPLICATION_VOIP);
+                byte[] wire = new byte[MicCrypto.MaxPacketSize];
+                byte[] encoded = new byte[MicCrypto.MaxCiphertextSize];
+                short[] silentPcm = new short[MicShare.FrameSamples];
+                short[] outPcm = new short[MicShare.FrameSamples];
+                uint seq = 1;
+
+                using var sender = new UdpClient();
+                var endpoint = new IPEndPoint(IPAddress.Loopback, port);
+
+                // Send 2 keepalive packets first.
+                for (int i = 0; i < 2; i++)
+                {
+                    int kaLen = MicCrypto.Seal(key!, sid, seq++, MicCrypto.FlagKeepalive, ReadOnlySpan<byte>.Empty, wire);
+                    await sender.SendAsync(wire.AsMemory(0, kaLen), endpoint);
+                }
+
+                // Send 104 silent Opus frames in small batches so the jitter buffer never overflows.
+                int sentVoice = 0;
+                while (sentVoice < 104)
+                {
+                    int batch = Math.Min(4, 104 - sentVoice);
+                    for (int i = 0; i < batch; i++)
+                    {
+                        int n = enc.Encode(silentPcm, MicShare.FrameSamples, encoded, encoded.Length);
+                        int len = MicCrypto.Seal(key!, sid, seq++, MicCrypto.FlagOpusFrame, encoded.AsSpan(0, n), wire);
+                        await sender.SendAsync(wire.AsMemory(0, len), endpoint);
+                        sentVoice++;
+                    }
+
+                    var deadline = DateTime.UtcNow.AddSeconds(2);
+                    while (DateTime.UtcNow < deadline && mic.GetStatusSnapshot().VoicePacketsRx < sentVoice)
+                        await Task.Delay(5);
+
+                    for (int i = 0; i < batch; i++)
+                        backend.ActiveFillCallback!(outPcm);
+                }
+
+                var silentSnap = mic.GetStatusSnapshot();
+                Assert.Equal(2, silentSnap.KeepalivePacketsRx);
+                Assert.True(silentSnap.VoicePacketsRx > MicShare.SilenceWarningMinVoicePackets);
+                Assert.True(silentSnap.DecodedFrames >= 100);
+                Assert.True(silentSnap.DecodedPeakAbs < MicShare.SilencePeakThreshold);
+                Assert.True(silentSnap.ClientSilenceWarning);
+
+                using (var stDoc = JsonDocument.Parse(mic.HandleStatus()))
+                {
+                    Assert.True(stDoc.RootElement.GetProperty("clientSilenceWarning").GetBoolean());
+                    Assert.Equal(2, stDoc.RootElement.GetProperty("keepalivePacketsRx").GetInt64());
+                }
+
+                // Now send 4 loud sine frames and verify peak/RMS jump and silence warning clears.
+                for (int i = 0; i < 4; i++)
+                {
+                    byte[] frame = EncodeSineOpusFrame(enc, i * MicShare.FrameSamples);
+                    int len = MicCrypto.Seal(key!, sid, seq++, MicCrypto.FlagOpusFrame, frame, wire);
+                    await sender.SendAsync(wire.AsMemory(0, len), endpoint);
+                }
+
+                var loudDeadline = DateTime.UtcNow.AddSeconds(2);
+                while (DateTime.UtcNow < loudDeadline && mic.GetStatusSnapshot().VoicePacketsRx < 108)
+                    await Task.Delay(5);
+
+                for (int i = 0; i < 6; i++)
+                    backend.ActiveFillCallback!(outPcm);
+
+                var loudSnap = mic.GetStatusSnapshot();
+                Assert.True(loudSnap.DecodedNonSilentFrames >= 1);
+                Assert.True(loudSnap.DecodedPeakAbs > 1000);
+                Assert.True(loudSnap.DecodedRmsAbs > 500);
+                Assert.False(loudSnap.ClientSilenceWarning);
+
+                using (var stDoc = JsonDocument.Parse(mic.HandleStatus()))
+                {
+                    Assert.False(stDoc.RootElement.GetProperty("clientSilenceWarning").GetBoolean());
+                    Assert.True(stDoc.RootElement.GetProperty("decodedPeakDbfs").GetDouble() < 0.0);
+                    Assert.True(stDoc.RootElement.GetProperty("decodedRmsDbfs").GetDouble() < 0.0);
+                }
+
+                mic.HandleEnd("client-a");
+            }
+            finally
+            {
+                MicShare.Enabled = prevEnabled;
+                MicShare.AutoSwitchDefaultMic = prevAuto;
+                MicShare.TargetDevice = prevTarget;
+                MicShare.JitterBufferMs = prevJitter;
+            }
+        }
+
+        [Fact]
+        public async Task MicShare_DefaultCaptureHijackDetection_DetectsSonarAndRecovery()
+        {
+            bool prevEnabled = MicShare.Enabled;
+            bool prevAuto = MicShare.AutoSwitchDefaultMic;
+            string prevTarget = MicShare.TargetDevice;
+
+            try
+            {
+                MicShare.Enabled = true;
+                MicShare.AutoSwitchDefaultMic = true;
+                MicShare.TargetDevice = "";
+
+                var backend = new FakeMicAudioBackend
+                {
+                    RenderEndpoints = { new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)") },
+                    CaptureEndpoints =
+                    {
+                        new MicAudioEndpoint("c-headset", "Microphone (USB Headset)"),
+                        new MicAudioEndpoint("c-steam", "Microphone (Steam Streaming Microphone)"),
+                        new MicAudioEndpoint("c-sonar", "SteelSeries Sonar - Microphone"),
+                    },
+                    SonarRunning = true,
+                };
+                using var mic = new MicShare(backend, udpPort: 0, idleTimeoutMs: 5_000, streamGoneGraceMs: 200)
+                {
+                    IsStreamActiveProvider = () => true,
+                };
+
+                int stateChanges = 0;
+                mic.StateChanged += () => stateChanges++;
+
+                Assert.Contains("\"ok\":true", mic.HandleStart("client-a", k => Convert.ToBase64String(k)));
+                Assert.Equal(1, stateChanges);
+                Assert.False(mic.GetStatusSnapshot().DefaultCaptureHijacked);
+
+                // Simulate SteelSeries Sonar stealing default capture.
+                var sonarEp = new MicAudioEndpoint("c-sonar", "SteelSeries Sonar - Microphone");
+                backend.ForcedDefaultCaptureState = new DefaultCaptureState(sonarEp, sonarEp);
+
+                var deadline = DateTime.UtcNow.AddSeconds(2);
+                while (DateTime.UtcNow < deadline && !mic.GetStatusSnapshot().DefaultCaptureHijacked)
+                    await Task.Delay(25);
+
+                var hijackedSnap = mic.GetStatusSnapshot();
+                Assert.True(hijackedSnap.DefaultCaptureHijacked);
+                Assert.Equal("SteelSeries Sonar - Microphone", hijackedSnap.HijackedByDevice);
+                Assert.True(hijackedSnap.SonarRunning);
+                Assert.Equal(2, stateChanges);
+
+                // Simulate default capture returning to expected Steam Mic.
+                var steamEp = new MicAudioEndpoint("c-steam", "Microphone (Steam Streaming Microphone)");
+                backend.ForcedDefaultCaptureState = new DefaultCaptureState(steamEp, steamEp);
+
+                deadline = DateTime.UtcNow.AddSeconds(2);
+                while (DateTime.UtcNow < deadline && mic.GetStatusSnapshot().DefaultCaptureHijacked)
+                    await Task.Delay(25);
+
+                Assert.False(mic.GetStatusSnapshot().DefaultCaptureHijacked);
+                Assert.Equal(3, stateChanges);
+                mic.HandleEnd("client-a");
+
+                // With AutoSwitchDefaultMic off, hijack detection stays inactive.
+                MicShare.AutoSwitchDefaultMic = false;
+                backend.ForcedDefaultCaptureState = new DefaultCaptureState(sonarEp, sonarEp);
+                Assert.Contains("\"ok\":true", mic.HandleStart("client-a", k => Convert.ToBase64String(k)));
+                await Task.Delay(250);
+                Assert.False(mic.GetStatusSnapshot().DefaultCaptureHijacked);
+                mic.HandleEnd("client-a");
+            }
+            finally
+            {
+                MicShare.Enabled = prevEnabled;
+                MicShare.AutoSwitchDefaultMic = prevAuto;
+                MicShare.TargetDevice = prevTarget;
+            }
+        }
+
+        [Fact]
+        public void MicShare_RunLoopbackSelfTest_EnforcesIdleSessionAndVirtualMicOnly()
+        {
+            bool prevEnabled = MicShare.Enabled;
+            bool prevAuto = MicShare.AutoSwitchDefaultMic;
+            string prevTarget = MicShare.TargetDevice;
+
+            try
+            {
+                MicShare.Enabled = true;
+                MicShare.AutoSwitchDefaultMic = false;
+                MicShare.TargetDevice = "";
+
+                var backend = new FakeMicAudioBackend
+                {
+                    RenderEndpoints = { new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)") },
+                    CaptureEndpoints = { new MicAudioEndpoint("c-steam", "Microphone (Steam Streaming Microphone)") },
+                };
+                using var mic = new MicShare(backend, udpPort: 0, idleTimeoutMs: 5_000)
+                {
+                    IsStreamActiveProvider = () => true,
+                };
+
+                // Passed when idle and virtual pair exists.
+                var okRes = mic.RunLoopbackSelfTest();
+                Assert.Equal(LoopbackTestStatus.Passed, okRes.Status);
+                Assert.Equal(1, backend.LoopbackCalls);
+
+                // Silent result propagates cleanly.
+                backend.NextLoopbackResult = new LoopbackTestResult(
+                    LoopbackTestStatus.Silent,
+                    "Speakers (Steam Streaming Microphone)",
+                    "Microphone (Steam Streaming Microphone)",
+                    0.0f,
+                    null,
+                    14400,
+                    "Loopback SILENT — try VB-CABLE");
+                var silentRes = mic.RunLoopbackSelfTest();
+                Assert.Equal(LoopbackTestStatus.Silent, silentRes.Status);
+                Assert.Equal(2, backend.LoopbackCalls);
+
+                // Physical speakers are strictly rejected without calling backend.
+                backend.RenderEndpoints.Add(new MicAudioEndpoint("r-realtek", "Realtek Speakers"));
+                var physRes = mic.RunLoopbackSelfTest("Realtek Speakers");
+                Assert.Equal(LoopbackTestStatus.RejectedNonVirtual, physRes.Status);
+                Assert.Equal(2, backend.LoopbackCalls);
+
+                // Missing paired capture is rejected without calling backend.
+                backend.CaptureEndpoints.Clear();
+                var noCapRes = mic.RunLoopbackSelfTest();
+                Assert.Equal(LoopbackTestStatus.MissingPairedCapture, noCapRes.Status);
+                Assert.Equal(2, backend.LoopbackCalls);
+
+                // Active session blocks loopback test.
+                backend.CaptureEndpoints.Add(new MicAudioEndpoint("c-steam", "Microphone (Steam Streaming Microphone)"));
+                Assert.Contains("\"ok\":true", mic.HandleStart("client-a", k => Convert.ToBase64String(k)));
+                var busyRes = mic.RunLoopbackSelfTest();
+                Assert.Equal(LoopbackTestStatus.RejectedActiveSession, busyRes.Status);
+                Assert.Equal(2, backend.LoopbackCalls);
+                mic.HandleEnd("client-a");
             }
             finally
             {

@@ -208,6 +208,10 @@ namespace StreamTweak.Services
         public bool IsSettingUpVirtualMic { get; set; }
         public bool VirtualMicSetupRebootRequired { get; set; }
         public bool VirtualMicSetupPendingVerify { get; set; }
+        public bool VirtualMicSetupForceVbCable { get; set; }
+        public bool SelectVbCableAfterSetup { get; set; }
+        public bool IsTestingMicLoopback { get; set; }
+        public LoopbackTestResult? LastLoopbackTestResult { get; set; }
         public string? VirtualMicSetupMessage { get; set; }
 
         public event Action? VirtualMicSetupStateChanged;

@@ -192,6 +192,102 @@ namespace StreamTweak.Tests
             Assert.Equal(48, Marshal.SizeOf<WindowsVirtualMicPlatform.ENUM_SERVICE_STATUSW>());
         }
 
+        [Fact]
+        public void GenerateSineToneMono16_AndComputePeakAndRmsAbs_HandlesInt16MinAndMinus12Dbfs()
+        {
+            short[] tone = new short[WasapiMicBackend.PcmFrameSamples];
+            PcmFormatConverter.GenerateSineToneMono16(tone, startSample: 0, WasapiMicBackend.PcmSampleRate, 1000.0, -12.0);
+            var (peak, rms) = PcmFormatConverter.ComputePeakAndRmsAbs(tone);
+
+            double expectedAmp = 32767.0 * Math.Pow(10.0, -12.0 / 20.0);
+            Assert.InRange(peak, expectedAmp - 20, expectedAmp + 20);
+            Assert.InRange(rms, expectedAmp / Math.Sqrt(2.0) - 40, expectedAmp / Math.Sqrt(2.0) + 40);
+
+            // Must not throw OverflowException on short.MinValue.
+            short[] extreme = { short.MinValue, 0, short.MaxValue };
+            var (extPeak, extRms) = PcmFormatConverter.ComputePeakAndRmsAbs(extreme);
+            Assert.Equal(32767, extPeak);
+            Assert.InRange(extRms, 26700, 26800);
+
+            // Silence returns (0, 0).
+            var (silPeak, silRms) = PcmFormatConverter.ComputePeakAndRmsAbs(new short[32]);
+            Assert.Equal(0, silPeak);
+            Assert.Equal(0, silRms);
+        }
+
+        [Fact]
+        public void MeasurePeakNormalized_HandlesAllFormatsRoundTripAndIgnoresNonFinite()
+        {
+            short[] tone = new short[480];
+            PcmFormatConverter.GenerateSineToneMono16(tone, 0, WasapiMicBackend.PcmSampleRate, 1000.0, -12.0);
+            double expected = Math.Pow(10.0, -12.0 / 20.0);
+
+            byte[] f32 = new byte[tone.Length * 2 * 4];
+            PcmFormatConverter.Mono16ToFloat32(tone, f32, channels: 2);
+            Assert.InRange(PcmFormatConverter.MeasurePeakNormalized(f32, PcmSampleFormat.Float32, 2, tone.Length), expected - 0.01, expected + 0.01);
+
+            byte[] i32 = new byte[tone.Length * 2 * 4];
+            PcmFormatConverter.Mono16ToInt32(tone, i32, channels: 2);
+            Assert.InRange(PcmFormatConverter.MeasurePeakNormalized(i32, PcmSampleFormat.Int32, 2, tone.Length), expected - 0.01, expected + 0.01);
+
+            byte[] i24 = new byte[tone.Length * 2 * 3];
+            PcmFormatConverter.Mono16ToInt24Packed(tone, i24, channels: 2);
+            Assert.InRange(PcmFormatConverter.MeasurePeakNormalized(i24, PcmSampleFormat.Int24Packed, 2, tone.Length), expected - 0.01, expected + 0.01);
+
+            byte[] i16 = new byte[tone.Length * 2 * 2];
+            PcmFormatConverter.Mono16ToInt16(tone, i16, channels: 2);
+            Assert.InRange(PcmFormatConverter.MeasurePeakNormalized(i16, PcmSampleFormat.Int16, 2, tone.Length), expected - 0.01, expected + 0.01);
+
+            // NaN / Infinity in Float32 must be ignored instead of poisoning the peak.
+            byte[] nonFinite = new byte[8];
+            BinaryPrimitives.WriteInt32LittleEndian(nonFinite.AsSpan(0, 4), BitConverter.SingleToInt32Bits(float.NaN));
+            BinaryPrimitives.WriteInt32LittleEndian(nonFinite.AsSpan(4, 4), BitConverter.SingleToInt32Bits(float.PositiveInfinity));
+            Assert.Equal(0f, PcmFormatConverter.MeasurePeakNormalized(nonFinite, PcmSampleFormat.Float32, 1, 2));
+
+            // Negative full-scale Int16/Int32/Int24 map cleanly to 1.0.
+            byte[] minI16 = new byte[2];
+            BinaryPrimitives.WriteInt16LittleEndian(minI16, short.MinValue);
+            Assert.Equal(1.0f, PcmFormatConverter.MeasurePeakNormalized(minI16, PcmSampleFormat.Int16, 1, 1));
+            byte[] minI32 = new byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(minI32, int.MinValue);
+            Assert.Equal(1.0f, PcmFormatConverter.MeasurePeakNormalized(minI32, PcmSampleFormat.Int32, 1, 1));
+            byte[] minI24 = { 0x00, 0x00, 0x80 };
+            Assert.Equal(1.0f, PcmFormatConverter.MeasurePeakNormalized(minI24, PcmSampleFormat.Int24Packed, 1, 1));
+        }
+
+        [Fact]
+        public void VirtualMicVolumeHelpers_EnforceThresholds_AndBackendRefusesPhysicalSpeakers()
+        {
+            Assert.True(WasapiMicBackend.ShouldRaiseRenderScalar(0.50f));
+            Assert.True(WasapiMicBackend.ShouldRaiseRenderScalar(0.94f));
+            Assert.False(WasapiMicBackend.ShouldRaiseRenderScalar(0.95f));
+            Assert.False(WasapiMicBackend.ShouldRaiseRenderScalar(1.00f));
+            Assert.False(WasapiMicBackend.ShouldRaiseRenderScalar(float.NaN));
+
+            Assert.True(WasapiMicBackend.ShouldNormalizeCaptureDb(30.0f, -60f, 30f, out float tBoost));
+            Assert.Equal(0.0f, tBoost);
+
+            Assert.True(WasapiMicBackend.ShouldNormalizeCaptureDb(-60.0f, -60f, 30f, out float tLow));
+            Assert.Equal(0.0f, tLow);
+
+            Assert.False(WasapiMicBackend.ShouldNormalizeCaptureDb(0.5f, -60f, 30f, out _));
+            Assert.False(WasapiMicBackend.ShouldNormalizeCaptureDb(-0.5f, -60f, 30f, out _));
+
+            // Narrow range below 0 dB clamps target to maxDb (-3 dB).
+            Assert.True(WasapiMicBackend.ShouldNormalizeCaptureDb(-20.0f, -60f, -3f, out float tNarrow));
+            Assert.Equal(-3.0f, tNarrow);
+
+            // Real backend refuses non-virtual speakers before touching COM.
+            var backend = new WasapiMicBackend();
+            var speakers = new MicAudioEndpoint("r-realtek", "Realtek Speakers");
+            var headset = new MicAudioEndpoint("c-headset", "Microphone (USB Headset)");
+            var volReport = backend.EnsureVirtualMicLevels(speakers, headset);
+            Assert.True(volReport.SkippedNonVirtual);
+
+            var loopRes = backend.RunLoopbackTest(speakers, headset);
+            Assert.Equal(LoopbackTestStatus.RejectedNonVirtual, loopRes.Status);
+        }
+
         private static byte[] BuildWaveFormatEx(ushort tag, ushort channels, uint rate, ushort bits)
         {
             byte[] buf = new byte[18];

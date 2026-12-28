@@ -394,7 +394,7 @@
                                     </Button>
                                 </Grid>
                             </Border>
-                            <Border Style="{StaticResource ST8_Row}" BorderThickness="0">
+                            <Border Style="{StaticResource ST8_Row}">
                                 <Grid>
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center" Margin="0,0,16,0">
@@ -418,8 +418,41 @@
                                     </StackPanel>
                                 </Grid>
                             </Border>
+                            <Border Style="{StaticResource ST8_Row}" BorderThickness="0">
+                                <Grid>
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center" Margin="0,0,16,0">
+                                        <TextBlock Text="Loopback self-test" Style="{StaticResource ST_RowLabel}"/>
+                                        <TextBlock Text="Checks virtual playback to capture with a 300 ms 1 kHz tone (-12 dBFS). Blocked during active sessions and for physical speakers."
+                                                   Style="{StaticResource ST_RowDescription}" TextWrapping="Wrap"/>
+                                        <TextBlock Text="{x:Bind Clients.LoopbackResultText, Mode=OneWay}"
+                                                   FontFamily="{StaticResource DMSansSemiBold}" FontSize="12" TextWrapping="Wrap"
+                                                   Foreground="{x:Bind Clients.LoopbackResultColorHex, Mode=OneWay, Converter={StaticResource HexToSolidColorBrushConverter}}"
+                                                   Visibility="{x:Bind Clients.HasLoopbackTestResult, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <ProgressRing IsActive="{x:Bind Clients.IsTestingMicLoopback, Mode=OneWay}" Width="18" Height="18"
+                                                      Visibility="{x:Bind Clients.IsTestingMicLoopback, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                        <Button Content="{x:Bind Clients.VbCableActionButtonText, Mode=OneWay}" Style="{StaticResource ST_ButtonGreen}"
+                                                Click="VbCableAction_Click"
+                                                Visibility="{x:Bind Clients.ShowVbCableActionButton, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                        <Button Content="Test loopback" Style="{StaticResource ST_ButtonSecondary}"
+                                                Click="TestMicLoopback_Click"
+                                                IsEnabled="{x:Bind Clients.CanTestMicLoopback, Mode=OneWay}"
+                                                ToolTipService.ToolTip="{x:Bind Clients.TestLoopbackTooltip, Mode=OneWay}"/>
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
                         </StackPanel>
                     </Border>
+                    <InfoBar IsOpen="{x:Bind Clients.HasMicSilenceWarning, Mode=OneWay}"
+                             Visibility="{x:Bind Clients.HasMicSilenceWarning, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}"
+                             IsClosable="False" Severity="Warning" Title="Client is sending silence"
+                             Message="{x:Bind Clients.MicSilenceWarningText, Mode=OneWay}"/>
+                    <InfoBar IsOpen="{x:Bind Clients.HasMicHijackWarning, Mode=OneWay}"
+                             Visibility="{x:Bind Clients.HasMicHijackWarning, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}"
+                             IsClosable="False" Severity="Warning" Title="Default microphone was switched away"
+                             Message="{x:Bind Clients.MicHijackWarningText, Mode=OneWay}"/>
                 </StackPanel>
             </StackPanel>
 

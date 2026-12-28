@@ -5,7 +5,8 @@ using StreamTweakService;
 if (args.Any(a => string.Equals(a, "--provision-virtual-mic", StringComparison.OrdinalIgnoreCase)))
 {
     bool allowVbCable = args.Any(a => string.Equals(a, "--allow-vbcable", StringComparison.OrdinalIgnoreCase));
-    ServiceLog.Write($"VirtualMic: CLI provisioning started (allowVbCable={allowVbCable})");
+    bool forceVbCable = args.Any(a => string.Equals(a, "--force-vbcable", StringComparison.OrdinalIgnoreCase));
+    ServiceLog.Write($"VirtualMic: CLI provisioning started (allowVbCable={allowVbCable}, forceVbCable={forceVbCable})");
 
     using var mutex = new Mutex(initiallyOwned: false, @"Global\FoggyBytes.StreamTweak.VirtualMicProvision");
     bool hasMutex = false;
@@ -34,7 +35,7 @@ if (args.Any(a => string.Equals(a, "--provision-virtual-mic", StringComparison.O
                 new WasapiMicBackend(ServiceLog.Write),
                 new WindowsVirtualMicPlatform(ServiceLog.Write),
                 ServiceLog.Write);
-            result = await provisioner.ProvisionAsync(allowVbCable, cts.Token);
+            result = await provisioner.ProvisionAsync(allowVbCable, cts.Token, forceVbCable);
         }
     }
     catch (Exception ex)

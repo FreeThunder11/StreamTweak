@@ -228,6 +228,12 @@ namespace StreamTweak.Views
         private async void SetupVirtualMic_Click(object sender, RoutedEventArgs e)
             => await Clients.SetupVirtualMicAsync();
 
+        private async void TestMicLoopback_Click(object sender, RoutedEventArgs e)
+            => await Clients.TestMicLoopbackAsync();
+
+        private async void VbCableAction_Click(object sender, RoutedEventArgs e)
+            => await Clients.SwitchOrInstallVbCableAsync();
+
         // ── Spatial audio ────────────────────────────────────────────────────────
 
         private void OnAudioPropertyChanged(object? sender, PropertyChangedEventArgs e)

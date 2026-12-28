@@ -1,6 +1,8 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -10,6 +12,44 @@ namespace StreamTweak
     public readonly record struct MicAudioEndpoint(string Id, string Name);
 
     public sealed record DefaultCaptureSnapshot(string? ConsoleId, string? MultimediaId, string? CommunicationsId);
+
+    public readonly record struct DefaultCaptureState(MicAudioEndpoint? Console, MicAudioEndpoint? Communications);
+
+    public readonly record struct AudioVolumeLevel(bool? Muted, float? Scalar, float? Db);
+
+    public sealed record EndpointDiagnosticSnapshot(
+        string Id,
+        string Name,
+        AudioEndpointFormat? Format,
+        bool? ExclusiveAllowed,
+        AudioVolumeLevel Volume);
+
+    public sealed record VirtualMicVolumeReport(
+        bool SkippedNonVirtual,
+        AudioVolumeLevel RenderBefore,
+        AudioVolumeLevel RenderAfter,
+        AudioVolumeLevel? CaptureBefore,
+        AudioVolumeLevel? CaptureAfter);
+
+    public enum LoopbackTestStatus
+    {
+        Passed,
+        Silent,
+        RejectedActiveSession,
+        RejectedNonVirtual,
+        MissingVirtualMic,
+        MissingPairedCapture,
+        Failed,
+    }
+
+    public sealed record LoopbackTestResult(
+        LoopbackTestStatus Status,
+        string RenderDeviceName,
+        string CaptureDeviceName,
+        float PeakNormalized,
+        double? PeakDb,
+        long CapturedFrames,
+        string Message);
 
     public readonly record struct AudioEndpointFormat(
         int Channels,
@@ -263,6 +303,98 @@ namespace StreamTweak
             }
         }
 
+        public static void GenerateSineToneMono16(
+            Span<short> dst,
+            int startSample,
+            int sampleRate = WasapiMicBackend.PcmSampleRate,
+            double frequencyHz = 1000.0,
+            double dbfs = -12.0)
+        {
+            if (dst.IsEmpty || sampleRate <= 0) return;
+            double amplitude = 32767.0 * Math.Pow(10.0, dbfs / 20.0);
+            double phaseStep = 2.0 * Math.PI * frequencyHz / sampleRate;
+            for (int i = 0; i < dst.Length; i++)
+            {
+                double v = Math.Sin(phaseStep * (startSample + i)) * amplitude;
+                dst[i] = (short)Math.Clamp(Math.Round(v), short.MinValue, short.MaxValue);
+            }
+        }
+
+        public static (int PeakAbs, int RmsAbs) ComputePeakAndRmsAbs(ReadOnlySpan<short> pcm)
+        {
+            if (pcm.IsEmpty) return (0, 0);
+            int max = 0;
+            long sumSq = 0;
+            for (int i = 0; i < pcm.Length; i++)
+            {
+                short s = pcm[i];
+                int a = s == short.MinValue ? 32767 : Math.Abs((int)s);
+                if (a > max) max = a;
+                sumSq += (long)a * a;
+            }
+            int rms = Math.Clamp((int)Math.Round(Math.Sqrt((double)sumSq / pcm.Length)), 0, 32767);
+            return (max, rms);
+        }
+
+        internal static float MeasurePeakNormalized(ReadOnlySpan<byte> data, PcmSampleFormat format, int channels, int frames)
+        {
+            if (channels < 1 || frames <= 0 || format == PcmSampleFormat.Unknown) return 0f;
+            int bytesPerSample = format switch
+            {
+                PcmSampleFormat.Float32 => 4,
+                PcmSampleFormat.Int32 => 4,
+                PcmSampleFormat.Int24Packed => 3,
+                PcmSampleFormat.Int16 => 2,
+                _ => 0,
+            };
+            if (bytesPerSample == 0) return 0f;
+
+            int maxSamples = data.Length / bytesPerSample;
+            int requested = (int)Math.Min((long)frames * channels, maxSamples);
+            double max = 0.0;
+
+            switch (format)
+            {
+                case PcmSampleFormat.Float32:
+                    for (int i = 0; i < requested; i++)
+                    {
+                        float v = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(data.Slice(i * 4, 4)));
+                        if (!float.IsFinite(v)) continue;
+                        double a = Math.Abs((double)v);
+                        if (a > max) max = a;
+                    }
+                    break;
+                case PcmSampleFormat.Int32:
+                    for (int i = 0; i < requested; i++)
+                    {
+                        int v = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(i * 4, 4));
+                        double a = v == int.MinValue ? 1.0 : Math.Abs((double)v) / 2147483648.0;
+                        if (a > max) max = a;
+                    }
+                    break;
+                case PcmSampleFormat.Int24Packed:
+                    for (int i = 0; i < requested; i++)
+                    {
+                        int o = i * 3;
+                        int v = data[o] | (data[o + 1] << 8) | (data[o + 2] << 16);
+                        if ((v & 0x800000) != 0) v |= unchecked((int)0xFF000000);
+                        double a = Math.Abs((double)v) / 8388608.0;
+                        if (a > max) max = a;
+                    }
+                    break;
+                case PcmSampleFormat.Int16:
+                    for (int i = 0; i < requested; i++)
+                    {
+                        short v = BinaryPrimitives.ReadInt16LittleEndian(data.Slice(i * 2, 2));
+                        double a = v == short.MinValue ? 1.0 : Math.Abs((double)v) / 32768.0;
+                        if (a > max) max = a;
+                    }
+                    break;
+            }
+
+            return (float)Math.Clamp(max, 0.0, 1.0);
+        }
+
         private static int ValidateArgs(int monoLen, int dstLen, int channels, int bytesPerSample)
         {
             if (channels < 1)
@@ -287,6 +419,12 @@ namespace StreamTweak
         bool TrySetEndpointDeviceFormat(string deviceId, int channels, int sampleRate, int bitsPerSample, uint channelMask, out string error);
         bool TryDisableExclusiveMode(string deviceId, out string error);
         bool TrySetCaptureGainDb(string captureDeviceId, float targetDb, out float? previousDb, out string error);
+        VirtualMicVolumeReport EnsureVirtualMicLevels(MicAudioEndpoint renderEndpoint, MicAudioEndpoint? captureEndpoint);
+        EndpointDiagnosticSnapshot? InspectEndpoint(string deviceId);
+        float? ReadEndpointPeak(string deviceId);
+        DefaultCaptureState GetDefaultCaptureState();
+        bool IsSonarRunning();
+        LoopbackTestResult RunLoopbackTest(MicAudioEndpoint renderEndpoint, MicAudioEndpoint captureEndpoint);
     }
 
     /// <summary>
@@ -321,14 +459,24 @@ namespace StreamTweak
         private const uint AudClntStreamFlagsSrcDefaultQuality = 0x08000000;
         private const uint AudClntBufferFlagsSilent = 0x2;
 
+        internal const float RenderMinScalar = 0.95f;
+        internal const float SessionMinScalar = 0.99f;
+        internal const float CaptureTargetDb = 0.0f;
+        internal const float CaptureToleranceDb = 1.0f;
+        internal const float LoopbackPassPeakThreshold = 0.01f;
+
         // 60 ms render buffer in 100-ns units (3 x 20 ms Opus frames).
         private const long RenderBufferDurationHns = 600_000;
+        private const long CaptureBufferDurationHns = 2_000_000;
 
         private static readonly Guid ClsidMMDeviceEnumerator = new("BCDE0395-E52F-467C-8E3D-C4579291692E");
         private static readonly Guid ClsidCPolicyConfigClient = new("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9");
         private static readonly Guid IidIAudioClient = new("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2");
         private static readonly Guid IidIAudioRenderClient = new("F294ACFC-3146-4483-A7BF-ADDCA7C260E2");
+        private static readonly Guid IidIAudioCaptureClient = new("C8ADBD64-E71E-48A0-A4DE-185C395CD317");
         private static readonly Guid IidIAudioEndpointVolume = new("5CDF2C82-841E-4546-9722-0CF74078229A");
+        private static readonly Guid IidISimpleAudioVolume = new("87CE5498-68D6-44E5-9215-6DA47EF883D8");
+        private static readonly Guid IidIAudioMeterInformation = new("C02216F6-8C67-4B5B-9D00-D008E73E0064");
 
         private static readonly PropertyKey PkeyDeviceFriendlyName = new()
         {
@@ -371,6 +519,30 @@ namespace StreamTweak
                 || name.Contains("CABLE Input", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("CABLE Output", StringComparison.OrdinalIgnoreCase);
         }
+
+        internal static bool IsVbCableRenderName(string? name) =>
+            !string.IsNullOrWhiteSpace(name) && name.Contains("CABLE Input", StringComparison.OrdinalIgnoreCase);
+
+        internal static bool IsVbCableCaptureName(string? name) =>
+            !string.IsNullOrWhiteSpace(name) && name.Contains("CABLE Output", StringComparison.OrdinalIgnoreCase);
+
+        internal static bool IsKnownVirtualMicPair(string? renderName, string? captureName) =>
+            IsKnownVirtualMicEndpointName(renderName) && IsKnownVirtualMicEndpointName(captureName);
+
+        internal static bool ShouldRaiseRenderScalar(float scalar) =>
+            float.IsFinite(scalar) && scalar < RenderMinScalar;
+
+        internal static bool ShouldNormalizeCaptureDb(float currentDb, float? minDb, float? maxDb, out float targetDb)
+        {
+            targetDb = minDb.HasValue && maxDb.HasValue && minDb.Value <= maxDb.Value
+                ? Math.Clamp(CaptureTargetDb, minDb.Value, maxDb.Value)
+                : CaptureTargetDb;
+            if (!float.IsFinite(currentDb)) return false;
+            return currentDb > targetDb + CaptureToleranceDb || currentDb < targetDb - CaptureToleranceDb;
+        }
+
+        internal static string FormatVolumeLevel(AudioVolumeLevel level) =>
+            $"mute={level.Muted?.ToString() ?? "?"}, scalar={level.Scalar?.ToString("0.00", CultureInfo.InvariantCulture) ?? "?"}, dB={level.Db?.ToString("0.0", CultureInfo.InvariantCulture) ?? "?"}";
 
         internal static MicAudioEndpoint? FindKnownVirtualMicRenderEndpoint(
             IReadOnlyList<MicAudioEndpoint> renderEndpoints,
@@ -726,6 +898,650 @@ namespace StreamTweak
             }
         }
 
+        public VirtualMicVolumeReport EnsureVirtualMicLevels(MicAudioEndpoint renderEndpoint, MicAudioEndpoint? captureEndpoint)
+        {
+            if (!IsKnownVirtualMicEndpointName(renderEndpoint.Name))
+            {
+                Log($"MicShare: skipped auto-unmute/volume for non-virtual render '{renderEndpoint.Name}'");
+                return new VirtualMicVolumeReport(SkippedNonVirtual: true, default, default, null, null);
+            }
+
+            AudioVolumeLevel renderBefore = default;
+            AudioVolumeLevel renderAfter = default;
+            AudioVolumeLevel? captureBefore = null;
+            AudioVolumeLevel? captureAfter = null;
+
+            object? enumObj = null;
+            try
+            {
+                enumObj = CreateComInstance(ClsidMMDeviceEnumerator);
+                if (enumObj is not IMMDeviceEnumerator enumerator)
+                    return new VirtualMicVolumeReport(false, renderBefore, renderAfter, captureBefore, captureAfter);
+
+                (renderBefore, renderAfter) = EnsureRenderEndpointVolume(enumerator, renderEndpoint);
+
+                if (captureEndpoint != null)
+                {
+                    if (IsKnownVirtualMicEndpointName(captureEndpoint.Value.Name))
+                    {
+                        var (cb, ca) = EnsureCaptureEndpointVolume(enumerator, captureEndpoint.Value);
+                        captureBefore = cb;
+                        captureAfter = ca;
+                    }
+                    else
+                    {
+                        Log($"MicShare: skipped auto-unmute/volume for non-virtual capture '{captureEndpoint.Value.Name}'");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"MicShare: EnsureVirtualMicLevels failed: {ex.Message}");
+            }
+            finally
+            {
+                ReleaseCom(enumObj);
+            }
+
+            return new VirtualMicVolumeReport(false, renderBefore, renderAfter, captureBefore, captureAfter);
+        }
+
+        private (AudioVolumeLevel Before, AudioVolumeLevel After) EnsureRenderEndpointVolume(
+            IMMDeviceEnumerator enumerator,
+            MicAudioEndpoint endpoint)
+        {
+            AudioVolumeLevel before = default;
+            AudioVolumeLevel after = default;
+            IMMDevice? dev = null;
+            object? volObj = null;
+            try
+            {
+                if (enumerator.GetDevice(endpoint.Id, out dev) < 0 || dev == null)
+                    return (before, after);
+
+                Guid iidVol = IidIAudioEndpointVolume;
+                if (dev.Activate(ref iidVol, ClsCtxAll, IntPtr.Zero, out volObj) < 0 || volObj is not IAudioEndpointVolume vol)
+                    return (before, after);
+
+                before = ReadVolumeLevel(vol);
+                if (before.Muted == true)
+                {
+                    int hr = vol.SetMute(false, IntPtr.Zero);
+                    if (hr < 0) Log($"MicShare: render SetMute(false) failed for '{endpoint.Name}' (0x{hr:X8})");
+                }
+                if (before.Scalar.HasValue && ShouldRaiseRenderScalar(before.Scalar.Value))
+                {
+                    int hr = vol.SetMasterVolumeLevelScalar(1.0f, IntPtr.Zero);
+                    if (hr < 0) Log($"MicShare: render SetMasterVolumeLevelScalar(1.0) failed for '{endpoint.Name}' (0x{hr:X8})");
+                }
+
+                after = ReadVolumeLevel(vol);
+                Log($"MicShare: render volume '{endpoint.Name}' before({FormatVolumeLevel(before)}) -> after({FormatVolumeLevel(after)})");
+            }
+            catch (Exception ex)
+            {
+                Log($"MicShare: EnsureRenderEndpointVolume failed for '{endpoint.Name}': {ex.Message}");
+            }
+            finally
+            {
+                ReleaseCom(volObj);
+                ReleaseCom(dev);
+            }
+            return (before, after);
+        }
+
+        private (AudioVolumeLevel Before, AudioVolumeLevel After) EnsureCaptureEndpointVolume(
+            IMMDeviceEnumerator enumerator,
+            MicAudioEndpoint endpoint)
+        {
+            AudioVolumeLevel before = default;
+            AudioVolumeLevel after = default;
+            IMMDevice? dev = null;
+            object? volObj = null;
+            try
+            {
+                if (enumerator.GetDevice(endpoint.Id, out dev) < 0 || dev == null)
+                    return (before, after);
+
+                Guid iidVol = IidIAudioEndpointVolume;
+                if (dev.Activate(ref iidVol, ClsCtxAll, IntPtr.Zero, out volObj) < 0 || volObj is not IAudioEndpointVolume vol)
+                    return (before, after);
+
+                before = ReadVolumeLevel(vol);
+                float? minDb = null;
+                float? maxDb = null;
+                if (vol.GetVolumeRange(out float rMin, out float rMax, out _) >= 0 &&
+                    float.IsFinite(rMin) && float.IsFinite(rMax))
+                {
+                    minDb = rMin;
+                    maxDb = rMax;
+                }
+
+                if (before.Muted == true)
+                {
+                    int hr = vol.SetMute(false, IntPtr.Zero);
+                    if (hr < 0) Log($"MicShare: capture SetMute(false) failed for '{endpoint.Name}' (0x{hr:X8})");
+                }
+
+                // Normalize capture strictly in dB when available: scalar 1.0 can equal +30 dB clipping.
+                if (before.Db.HasValue)
+                {
+                    if (ShouldNormalizeCaptureDb(before.Db.Value, minDb, maxDb, out float targetDb))
+                    {
+                        int hr = vol.SetMasterVolumeLevel(targetDb, IntPtr.Zero);
+                        if (hr < 0)
+                            Log($"MicShare: capture SetMasterVolumeLevel({targetDb:0.0} dB) failed for '{endpoint.Name}' (0x{hr:X8})");
+                    }
+                }
+                else if (before.Scalar.HasValue && ShouldRaiseRenderScalar(before.Scalar.Value))
+                {
+                    int hr = vol.SetMasterVolumeLevelScalar(1.0f, IntPtr.Zero);
+                    if (hr < 0)
+                        Log($"MicShare: capture SetMasterVolumeLevelScalar(1.0) failed for '{endpoint.Name}' (0x{hr:X8})");
+                }
+
+                after = ReadVolumeLevel(vol);
+                Log($"MicShare: capture volume '{endpoint.Name}' before({FormatVolumeLevel(before)}) -> after({FormatVolumeLevel(after)})");
+            }
+            catch (Exception ex)
+            {
+                Log($"MicShare: EnsureCaptureEndpointVolume failed for '{endpoint.Name}': {ex.Message}");
+            }
+            finally
+            {
+                ReleaseCom(volObj);
+                ReleaseCom(dev);
+            }
+            return (before, after);
+        }
+
+        public EndpointDiagnosticSnapshot? InspectEndpoint(string deviceId)
+        {
+            if (string.IsNullOrWhiteSpace(deviceId)) return null;
+            object? enumObj = null;
+            object? policyObj = null;
+            try
+            {
+                enumObj = CreateComInstance(ClsidMMDeviceEnumerator);
+                if (enumObj is not IMMDeviceEnumerator enumerator) return null;
+
+                policyObj = CreateComInstance(ClsidCPolicyConfigClient);
+                IPolicyConfig? policy = policyObj as IPolicyConfig;
+
+                string name = GetEndpointFriendlyName(enumerator, deviceId);
+                var (fmt, excl) = ReadEndpointConfig(enumerator, policy, deviceId);
+                var vol = ReadEndpointVolume(enumerator, deviceId);
+                return new EndpointDiagnosticSnapshot(deviceId, name, fmt, excl, vol);
+            }
+            catch (Exception ex)
+            {
+                Log($"MicShare: InspectEndpoint failed for '{deviceId}': {ex.Message}");
+                return null;
+            }
+            finally
+            {
+                ReleaseCom(policyObj);
+                ReleaseCom(enumObj);
+            }
+        }
+
+        public float? ReadEndpointPeak(string deviceId)
+        {
+            if (string.IsNullOrWhiteSpace(deviceId)) return null;
+            object? enumObj = null;
+            IMMDevice? dev = null;
+            object? meterObj = null;
+            try
+            {
+                enumObj = CreateComInstance(ClsidMMDeviceEnumerator);
+                if (enumObj is not IMMDeviceEnumerator enumerator) return null;
+                if (enumerator.GetDevice(deviceId, out dev) < 0 || dev == null) return null;
+
+                Guid iidMeter = IidIAudioMeterInformation;
+                if (dev.Activate(ref iidMeter, ClsCtxAll, IntPtr.Zero, out meterObj) < 0 || meterObj is not IAudioMeterInformation meter)
+                    return null;
+
+                if (meter.GetPeakValue(out float peak) < 0 || !float.IsFinite(peak))
+                    return null;
+                return Math.Clamp(peak, 0f, 1f);
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                ReleaseCom(meterObj);
+                ReleaseCom(dev);
+                ReleaseCom(enumObj);
+            }
+        }
+
+        public DefaultCaptureState GetDefaultCaptureState()
+        {
+            object? enumObj = null;
+            try
+            {
+                enumObj = CreateComInstance(ClsidMMDeviceEnumerator);
+                if (enumObj is not IMMDeviceEnumerator enumerator) return default;
+
+                MicAudioEndpoint? consoleEp = ReadDefaultEndpoint(enumerator, ECapture, ERole.Console);
+                MicAudioEndpoint? commEp = ReadDefaultEndpoint(enumerator, ECapture, ERole.Communications);
+                return new DefaultCaptureState(consoleEp, commEp);
+            }
+            catch
+            {
+                return default;
+            }
+            finally
+            {
+                ReleaseCom(enumObj);
+            }
+        }
+
+        public bool IsSonarRunning()
+        {
+            Process[]? procs = null;
+            try
+            {
+                procs = Process.GetProcessesByName("SteelSeriesSonar");
+                return procs.Length > 0;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (procs != null)
+                {
+                    foreach (var p in procs)
+                    {
+                        try { p.Dispose(); } catch { }
+                    }
+                }
+            }
+        }
+
+        public LoopbackTestResult RunLoopbackTest(MicAudioEndpoint renderEndpoint, MicAudioEndpoint captureEndpoint)
+        {
+            if (!IsKnownVirtualMicPair(renderEndpoint.Name, captureEndpoint.Name))
+            {
+                Log($"MicShare: loopback self-test rejected for non-virtual pair '{renderEndpoint.Name}' -> '{captureEndpoint.Name}'");
+                return new LoopbackTestResult(
+                    LoopbackTestStatus.RejectedNonVirtual,
+                    renderEndpoint.Name,
+                    captureEndpoint.Name,
+                    0f,
+                    null,
+                    0,
+                    "Loopback test is only allowed for known virtual microphones (Steam Streaming Microphone or VB-CABLE).");
+            }
+
+            EnsureVirtualMicLevels(renderEndpoint, captureEndpoint);
+
+            int stopFlag = 0;
+            float maxCapturePeak = 0f;
+            long capturedFrames = 0;
+            float? renderMeter = null;
+            float? captureMeter = null;
+            string? threadError = null;
+
+            var thread = new Thread(() =>
+            {
+                object? enumObj = null;
+                IMMDevice? renderDev = null;
+                IMMDevice? captureDev = null;
+                object? renderClientObj = null;
+                IAudioClient? renderAudioClient = null;
+                object? captureClientObj = null;
+                IAudioClient? captureAudioClient = null;
+                object? renderSvcObj = null;
+                IAudioRenderClient? renderSvc = null;
+                object? captureSvcObj = null;
+                IAudioCaptureClient? captureSvc = null;
+                IntPtr renderMixPtr = IntPtr.Zero;
+                IntPtr captureMixPtr = IntPtr.Zero;
+                IntPtr fallbackFmtPtr = IntPtr.Zero;
+                bool renderStarted = false;
+                bool captureStarted = false;
+
+                IAudioClient ActivateClient(IMMDevice dev, ref object? objSlot, ref IAudioClient? clientSlot)
+                {
+                    ReleaseCom(clientSlot);
+                    ReleaseCom(objSlot);
+                    clientSlot = null;
+                    objSlot = null;
+
+                    Guid iid = IidIAudioClient;
+                    int actHr = dev.Activate(ref iid, ClsCtxAll, IntPtr.Zero, out objSlot);
+                    if (actHr < 0 || objSlot is not IAudioClient ac)
+                        throw new COMException($"Activate IAudioClient failed (0x{actHr:X8})", actHr);
+                    clientSlot = ac;
+                    return ac;
+                }
+
+                try
+                {
+                    enumObj = CreateComInstance(ClsidMMDeviceEnumerator);
+                    if (enumObj is not IMMDeviceEnumerator enumerator)
+                        throw new InvalidOperationException("MMDeviceEnumerator unavailable");
+
+                    int hr = enumerator.GetDevice(captureEndpoint.Id, out captureDev);
+                    if (hr < 0 || captureDev == null)
+                        throw new COMException($"Capture GetDevice failed (0x{hr:X8})", hr);
+
+                    hr = enumerator.GetDevice(renderEndpoint.Id, out renderDev);
+                    if (hr < 0 || renderDev == null)
+                        throw new COMException($"Render GetDevice failed (0x{hr:X8})", hr);
+
+                    var fbFmt = new WaveFormatEx
+                    {
+                        wFormatTag = PcmFormatConverter.WaveFormatPcm,
+                        nChannels = PcmChannels,
+                        nSamplesPerSec = PcmSampleRate,
+                        wBitsPerSample = 16,
+                        nBlockAlign = PcmChannels * 2,
+                        nAvgBytesPerSec = PcmSampleRate * PcmChannels * 2,
+                        cbSize = 0,
+                    };
+                    fallbackFmtPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf<WaveFormatEx>());
+                    Marshal.StructureToPtr(fbFmt, fallbackFmtPtr, fDeleteOld: false);
+
+                    var fbParsed = new ParsedWaveFormat(
+                        PcmSampleFormat.Int16,
+                        PcmChannels,
+                        PcmSampleRate,
+                        16,
+                        16,
+                        PcmChannels * 2,
+                        0,
+                        PcmFormatConverter.WaveFormatPcm,
+                        Guid.Empty);
+                    uint fbFlags = AudClntStreamFlagsAutoConvertPcm | AudClntStreamFlagsSrcDefaultQuality;
+
+                    // Open capture first so it never misses the start of the test tone.
+                    captureAudioClient = ActivateClient(captureDev, ref captureClientObj, ref captureAudioClient);
+                    ParsedWaveFormat activeCaptureFmt = default;
+                    bool captureInited = false;
+                    if (captureAudioClient.GetMixFormat(out captureMixPtr) >= 0 && captureMixPtr != IntPtr.Zero)
+                    {
+                        var cm = ParseWaveFormatFromPtr(captureMixPtr);
+                        if (cm.SampleFormat != PcmSampleFormat.Unknown &&
+                            cm.SampleRate > 0 &&
+                            cm.Channels is >= 1 and <= 8 &&
+                            cm.BitsPerSample > 0 &&
+                            cm.BlockAlign == cm.Channels * (cm.BitsPerSample / 8))
+                        {
+                            if (captureAudioClient.Initialize(AudClntShareModeShared, 0, CaptureBufferDurationHns, 0, captureMixPtr, IntPtr.Zero) >= 0)
+                            {
+                                activeCaptureFmt = cm;
+                                captureInited = true;
+                            }
+                            else
+                            {
+                                captureAudioClient = ActivateClient(captureDev, ref captureClientObj, ref captureAudioClient);
+                            }
+                        }
+                    }
+
+                    if (!captureInited)
+                    {
+                        hr = captureAudioClient.Initialize(AudClntShareModeShared, fbFlags, CaptureBufferDurationHns, 0, fallbackFmtPtr, IntPtr.Zero);
+                        if (hr < 0)
+                            throw new COMException($"Capture Initialize failed (0x{hr:X8})", hr);
+                        activeCaptureFmt = fbParsed;
+                    }
+
+                    Guid iidCap = IidIAudioCaptureClient;
+                    hr = captureAudioClient.GetService(ref iidCap, out captureSvcObj);
+                    if (hr < 0 || captureSvcObj is not IAudioCaptureClient cc)
+                        throw new COMException($"GetService IAudioCaptureClient failed (0x{hr:X8})", hr);
+                    captureSvc = cc;
+
+                    hr = captureAudioClient.Start();
+                    if (hr < 0)
+                        throw new COMException($"Capture Start failed (0x{hr:X8})", hr);
+                    captureStarted = true;
+
+                    // Open virtual render endpoint and force session volume unmuted at 1.0.
+                    renderAudioClient = ActivateClient(renderDev, ref renderClientObj, ref renderAudioClient);
+                    ParsedWaveFormat activeRenderFmt = default;
+                    bool renderInited = false;
+                    if (renderAudioClient.GetMixFormat(out renderMixPtr) >= 0 && renderMixPtr != IntPtr.Zero)
+                    {
+                        var rm = ParseWaveFormatFromPtr(renderMixPtr);
+                        if (rm.IsSupportedNative48k)
+                        {
+                            if (renderAudioClient.Initialize(AudClntShareModeShared, 0, RenderBufferDurationHns, 0, renderMixPtr, IntPtr.Zero) >= 0)
+                            {
+                                activeRenderFmt = rm;
+                                renderInited = true;
+                            }
+                            else
+                            {
+                                renderAudioClient = ActivateClient(renderDev, ref renderClientObj, ref renderAudioClient);
+                            }
+                        }
+                    }
+
+                    if (!renderInited)
+                    {
+                        hr = renderAudioClient.Initialize(AudClntShareModeShared, fbFlags, RenderBufferDurationHns, 0, fallbackFmtPtr, IntPtr.Zero);
+                        if (hr < 0)
+                            throw new COMException($"Render Initialize failed (0x{hr:X8})", hr);
+                        activeRenderFmt = fbParsed;
+                    }
+
+                    EnsureSessionVolume(renderAudioClient, renderEndpoint.Name, _log);
+
+                    hr = renderAudioClient.GetBufferSize(out uint renderBufFrames);
+                    if (hr < 0 || renderBufFrames == 0)
+                        throw new COMException($"Render GetBufferSize failed (0x{hr:X8})", hr);
+
+                    Guid iidRen = IidIAudioRenderClient;
+                    hr = renderAudioClient.GetService(ref iidRen, out renderSvcObj);
+                    if (hr < 0 || renderSvcObj is not IAudioRenderClient rc)
+                        throw new COMException($"GetService IAudioRenderClient failed (0x{hr:X8})", hr);
+                    renderSvc = rc;
+
+                    hr = renderSvc.GetBuffer(renderBufFrames, out _);
+                    if (hr < 0)
+                        throw new COMException($"Render initial GetBuffer failed (0x{hr:X8})", hr);
+                    hr = renderSvc.ReleaseBuffer(renderBufFrames, AudClntBufferFlagsSilent);
+                    if (hr < 0)
+                        throw new COMException($"Render initial ReleaseBuffer failed (0x{hr:X8})", hr);
+
+                    hr = renderAudioClient.Start();
+                    if (hr < 0)
+                        throw new COMException($"Render Start failed (0x{hr:X8})", hr);
+                    renderStarted = true;
+
+                    const int toneFramesTotal = (PcmSampleRate * 300) / 1000; // 300 ms
+                    const long testDurationMs = 420;
+                    int renderFramesSent = 0;
+                    short[] toneBuf = new short[checked((int)renderBufFrames)];
+                    byte[] renderOutBuf = new byte[checked((int)renderBufFrames * activeRenderFmt.BlockAlign)];
+                    byte[] captureCopyBuf = new byte[Math.Max(activeCaptureFmt.BlockAlign * 2048, 8192)];
+
+                    var sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < testDurationMs && Volatile.Read(ref stopFlag) == 0)
+                    {
+                        if (renderAudioClient.GetCurrentPadding(out uint padding) >= 0)
+                        {
+                            uint available = renderBufFrames > padding ? renderBufFrames - padding : 0;
+                            if (available > 0)
+                            {
+                                int count = (int)available;
+                                hr = renderSvc.GetBuffer(available, out IntPtr rData);
+                                if (hr >= 0 && rData != IntPtr.Zero)
+                                {
+                                    bool hasTone = false;
+                                    try
+                                    {
+                                        int toneCount = Math.Clamp(toneFramesTotal - renderFramesSent, 0, count);
+                                        if (toneCount > 0)
+                                        {
+                                            hasTone = true;
+                                            PcmFormatConverter.GenerateSineToneMono16(
+                                                toneBuf.AsSpan(0, toneCount),
+                                                renderFramesSent,
+                                                PcmSampleRate,
+                                                frequencyHz: 1000.0,
+                                                dbfs: -12.0);
+                                            if (toneCount < count)
+                                                toneBuf.AsSpan(toneCount, count - toneCount).Clear();
+                                            PcmFormatConverter.ConvertMono16(
+                                                toneBuf.AsSpan(0, count),
+                                                renderOutBuf.AsSpan(0, count * activeRenderFmt.BlockAlign),
+                                                activeRenderFmt.SampleFormat,
+                                                activeRenderFmt.Channels);
+                                            Marshal.Copy(renderOutBuf, 0, rData, count * activeRenderFmt.BlockAlign);
+                                        }
+                                        renderFramesSent += count;
+                                    }
+                                    finally
+                                    {
+                                        renderSvc.ReleaseBuffer(available, hasTone ? 0u : AudClntBufferFlagsSilent);
+                                    }
+                                }
+                            }
+                        }
+
+                        while (captureSvc.GetNextPacketSize(out uint nextFrames) >= 0 && nextFrames > 0)
+                        {
+                            int cHr = captureSvc.GetBuffer(out IntPtr cData, out uint numFrames, out uint cFlags, out _, out _);
+                            if (cHr != 0 || numFrames == 0)
+                                break;
+                            try
+                            {
+                                capturedFrames += numFrames;
+                                if ((cFlags & AudClntBufferFlagsSilent) == 0 && cData != IntPtr.Zero)
+                                {
+                                    int bytes = checked((int)numFrames * activeCaptureFmt.BlockAlign);
+                                    if (captureCopyBuf.Length < bytes)
+                                        captureCopyBuf = new byte[bytes];
+                                    Marshal.Copy(cData, captureCopyBuf, 0, bytes);
+                                    float peak = PcmFormatConverter.MeasurePeakNormalized(
+                                        captureCopyBuf.AsSpan(0, bytes),
+                                        activeCaptureFmt.SampleFormat,
+                                        activeCaptureFmt.Channels,
+                                        (int)numFrames);
+                                    if (peak > maxCapturePeak) maxCapturePeak = peak;
+                                }
+                            }
+                            finally
+                            {
+                                captureSvc.ReleaseBuffer(numFrames);
+                            }
+                        }
+
+                        if (!renderMeter.HasValue && sw.ElapsedMilliseconds >= 150)
+                        {
+                            renderMeter = ReadEndpointPeak(renderEndpoint.Id);
+                            captureMeter = ReadEndpointPeak(captureEndpoint.Id);
+                        }
+
+                        Thread.Sleep(5);
+                    }
+
+                    float? finalRenderMeter = ReadEndpointPeak(renderEndpoint.Id);
+                    float? finalCaptureMeter = ReadEndpointPeak(captureEndpoint.Id);
+                    if (finalRenderMeter.HasValue && (!renderMeter.HasValue || finalRenderMeter.Value > renderMeter.Value))
+                        renderMeter = finalRenderMeter;
+                    if (finalCaptureMeter.HasValue && (!captureMeter.HasValue || finalCaptureMeter.Value > captureMeter.Value))
+                        captureMeter = finalCaptureMeter;
+                }
+                catch (COMException ex)
+                {
+                    threadError = $"{ex.Message} (0x{ex.ErrorCode:X8})";
+                }
+                catch (Exception ex)
+                {
+                    threadError = ex.Message;
+                }
+                finally
+                {
+                    if (renderStarted && renderAudioClient != null)
+                    {
+                        try { renderAudioClient.Stop(); } catch { }
+                    }
+                    if (captureStarted && captureAudioClient != null)
+                    {
+                        try { captureAudioClient.Stop(); } catch { }
+                    }
+                    if (renderMixPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(renderMixPtr);
+                    if (captureMixPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(captureMixPtr);
+                    if (fallbackFmtPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(fallbackFmtPtr);
+                    ReleaseCom(renderSvc);
+                    ReleaseCom(renderSvcObj);
+                    ReleaseCom(captureSvc);
+                    ReleaseCom(captureSvcObj);
+                    ReleaseCom(renderAudioClient);
+                    ReleaseCom(renderClientObj);
+                    ReleaseCom(captureAudioClient);
+                    ReleaseCom(captureClientObj);
+                    ReleaseCom(renderDev);
+                    ReleaseCom(captureDev);
+                    ReleaseCom(enumObj);
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "MicLoopbackTest",
+            };
+            thread.SetApartmentState(ApartmentState.MTA);
+            thread.Start();
+
+            if (!thread.Join(3000))
+            {
+                Interlocked.Exchange(ref stopFlag, 1);
+                Log($"MicShare: loopback self-test timed out for '{renderEndpoint.Name}' -> '{captureEndpoint.Name}'");
+                return new LoopbackTestResult(
+                    LoopbackTestStatus.Failed,
+                    renderEndpoint.Name,
+                    captureEndpoint.Name,
+                    0f,
+                    null,
+                    0,
+                    "Loopback test timed out.");
+            }
+
+            if (threadError != null)
+            {
+                Log($"MicShare: loopback self-test failed for '{renderEndpoint.Name}' -> '{captureEndpoint.Name}': {threadError}");
+                return new LoopbackTestResult(
+                    LoopbackTestStatus.Failed,
+                    renderEndpoint.Name,
+                    captureEndpoint.Name,
+                    maxCapturePeak,
+                    maxCapturePeak > 0f ? 20.0 * Math.Log10(maxCapturePeak) : null,
+                    capturedFrames,
+                    $"Loopback test failed: {threadError}");
+            }
+
+            double? peakDb = maxCapturePeak > 0f ? 20.0 * Math.Log10(maxCapturePeak) : null;
+            bool passed = maxCapturePeak >= LoopbackPassPeakThreshold;
+            LoopbackTestStatus status = passed ? LoopbackTestStatus.Passed : LoopbackTestStatus.Silent;
+            string peakDbText = peakDb.HasValue ? $"{peakDb.Value.ToString("0.0", CultureInfo.InvariantCulture)} dB" : "-inf dB";
+            string rMeter = renderMeter?.ToString("0.000", CultureInfo.InvariantCulture) ?? "n/a";
+            string cMeter = captureMeter?.ToString("0.000", CultureInfo.InvariantCulture) ?? "n/a";
+            string message = passed
+                ? $"Loopback OK ({peakDb!.Value.ToString("0.0", CultureInfo.InvariantCulture)} dB)"
+                : "Loopback SILENT — try VB-CABLE";
+
+            Log($"MicShare: loopback self-test '{renderEndpoint.Name}' -> '{captureEndpoint.Name}': frames={capturedFrames}, capturePeak={maxCapturePeak.ToString("0.000", CultureInfo.InvariantCulture)} ({peakDbText}), renderMeter={rMeter}, captureMeter={cMeter}, status={status}");
+
+            return new LoopbackTestResult(
+                status,
+                renderEndpoint.Name,
+                captureEndpoint.Name,
+                maxCapturePeak,
+                peakDb,
+                capturedFrames,
+                message);
+        }
+
         public DefaultCaptureSnapshot? SwitchDefaultCaptureTo(string captureDeviceId)
         {
             if (string.IsNullOrWhiteSpace(captureDeviceId)) return null;
@@ -747,6 +1563,10 @@ namespace StreamTweak
                     return null;
                 }
 
+                string prevConsoleName = GetEndpointFriendlyName(enumerator, prevConsole);
+                string prevCommName = GetEndpointFriendlyName(enumerator, prevComm);
+                string targetName = GetEndpointFriendlyName(enumerator, captureDeviceId);
+
                 policyObj = CreateComInstance(ClsidCPolicyConfigClient);
                 if (policyObj is not IPolicyConfig policy) return null;
 
@@ -756,11 +1576,11 @@ namespace StreamTweak
 
                 if (hrConsole < 0 && hrMulti < 0 && hrComm < 0)
                 {
-                    Log($"MicShare: SetDefaultEndpoint failed (0x{hrConsole:X8})");
+                    Log($"MicShare: SetDefaultEndpoint failed for '{targetName}' (0x{hrConsole:X8})");
                     return null;
                 }
 
-                Log($"MicShare: default capture switched (console=0x{hrConsole:X8}, comm=0x{hrComm:X8})");
+                Log($"MicShare: default capture switched '{prevConsoleName}' (comm='{prevCommName}') -> '{targetName}' (console=0x{hrConsole:X8}, comm=0x{hrComm:X8})");
                 return new DefaultCaptureSnapshot(prevConsole, prevMultimedia, prevComm);
             }
             catch (Exception ex)
@@ -778,6 +1598,7 @@ namespace StreamTweak
         public void RestoreDefaultCapture(DefaultCaptureSnapshot snapshot)
         {
             object? policyObj = null;
+            object? enumObj = null;
             try
             {
                 policyObj = CreateComInstance(ClsidCPolicyConfigClient);
@@ -790,7 +1611,12 @@ namespace StreamTweak
                 if (!string.IsNullOrWhiteSpace(snapshot.CommunicationsId))
                     policy.SetDefaultEndpoint(snapshot.CommunicationsId, ERole.Communications);
 
-                Log("MicShare: default capture restored");
+                string restoredName = snapshot.ConsoleId ?? snapshot.MultimediaId ?? snapshot.CommunicationsId ?? "none";
+                enumObj = CreateComInstance(ClsidMMDeviceEnumerator);
+                if (enumObj is IMMDeviceEnumerator enumerator)
+                    restoredName = GetEndpointFriendlyName(enumerator, snapshot.ConsoleId ?? snapshot.MultimediaId ?? snapshot.CommunicationsId);
+
+                Log($"MicShare: default capture restored -> '{restoredName}'");
             }
             catch (Exception ex)
             {
@@ -798,6 +1624,7 @@ namespace StreamTweak
             }
             finally
             {
+                ReleaseCom(enumObj);
                 ReleaseCom(policyObj);
             }
         }
@@ -1040,6 +1867,124 @@ namespace StreamTweak
             return result;
         }
 
+        private static AudioVolumeLevel ReadVolumeLevel(IAudioEndpointVolume vol)
+        {
+            bool? muted = vol.GetMute(out bool m) >= 0 ? m : null;
+            float? scalar = vol.GetMasterVolumeLevelScalar(out float s) >= 0 && float.IsFinite(s) ? s : null;
+            float? db = vol.GetMasterVolumeLevel(out float d) >= 0 && float.IsFinite(d) ? d : null;
+            return new AudioVolumeLevel(muted, scalar, db);
+        }
+
+        private static AudioVolumeLevel ReadEndpointVolume(IMMDeviceEnumerator enumerator, string deviceId)
+        {
+            IMMDevice? dev = null;
+            object? volObj = null;
+            try
+            {
+                if (enumerator.GetDevice(deviceId, out dev) < 0 || dev == null)
+                    return default;
+                Guid iidVol = IidIAudioEndpointVolume;
+                if (dev.Activate(ref iidVol, ClsCtxAll, IntPtr.Zero, out volObj) < 0 || volObj is not IAudioEndpointVolume vol)
+                    return default;
+                return ReadVolumeLevel(vol);
+            }
+            catch
+            {
+                return default;
+            }
+            finally
+            {
+                ReleaseCom(volObj);
+                ReleaseCom(dev);
+            }
+        }
+
+        private static void EnsureSessionVolume(IAudioClient audioClient, string endpointName, Action<string>? log)
+        {
+            if (!IsKnownVirtualMicEndpointName(endpointName))
+                return;
+
+            object? volObj = null;
+            try
+            {
+                Guid iidSimpleVol = IidISimpleAudioVolume;
+                int hr = audioClient.GetService(ref iidSimpleVol, out volObj);
+                if (hr < 0 || volObj is not ISimpleAudioVolume vol)
+                {
+                    log?.Invoke($"MicShare: GetService ISimpleAudioVolume failed for '{endpointName}' (0x{hr:X8})");
+                    return;
+                }
+
+                bool? beforeMute = vol.GetMute(out bool bm) >= 0 ? bm : null;
+                float? beforeScalar = vol.GetMasterVolume(out float bs) >= 0 && float.IsFinite(bs) ? bs : null;
+
+                if (beforeMute == true)
+                {
+                    int mHr = vol.SetMute(false, IntPtr.Zero);
+                    if (mHr < 0) log?.Invoke($"MicShare: session SetMute(false) failed for '{endpointName}' (0x{mHr:X8})");
+                }
+                if (beforeScalar.HasValue && beforeScalar.Value < SessionMinScalar)
+                {
+                    int vHr = vol.SetMasterVolume(1.0f, IntPtr.Zero);
+                    if (vHr < 0) log?.Invoke($"MicShare: session SetMasterVolume(1.0) failed for '{endpointName}' (0x{vHr:X8})");
+                }
+
+                bool? afterMute = vol.GetMute(out bool am) >= 0 ? am : null;
+                float? afterScalar = vol.GetMasterVolume(out float @as) >= 0 && float.IsFinite(@as) ? @as : null;
+                log?.Invoke(
+                    $"MicShare: session volume '{endpointName}' before(mute={beforeMute?.ToString() ?? "?"}, scalar={beforeScalar?.ToString("0.00", CultureInfo.InvariantCulture) ?? "?"}) -> " +
+                    $"after(mute={afterMute?.ToString() ?? "?"}, scalar={afterScalar?.ToString("0.00", CultureInfo.InvariantCulture) ?? "?"})");
+            }
+            catch (Exception ex)
+            {
+                log?.Invoke($"MicShare: EnsureSessionVolume failed for '{endpointName}': {ex.Message}");
+            }
+            finally
+            {
+                ReleaseCom(volObj);
+            }
+        }
+
+        private static string GetEndpointFriendlyName(IMMDeviceEnumerator enumerator, string? deviceId)
+        {
+            if (string.IsNullOrWhiteSpace(deviceId)) return "none";
+            IMMDevice? device = null;
+            IPropertyStore? store = null;
+            try
+            {
+                if (enumerator.GetDevice(deviceId, out device) < 0 || device == null)
+                    return deviceId;
+                if (device.OpenPropertyStore(StgmRead, out store) >= 0 && store != null)
+                {
+                    var key = PkeyDeviceFriendlyName;
+                    var prop = default(PropVariant);
+                    try
+                    {
+                        if (store.GetValue(ref key, out prop) >= 0 && prop.vt == VtLpwstr && prop.ptr != IntPtr.Zero)
+                            return Marshal.PtrToStringUni(prop.ptr) ?? deviceId;
+                    }
+                    finally
+                    {
+                        PropVariantClear(ref prop);
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                ReleaseCom(store);
+                ReleaseCom(device);
+            }
+            return deviceId;
+        }
+
+        private static MicAudioEndpoint? ReadDefaultEndpoint(IMMDeviceEnumerator enumerator, int dataFlow, ERole role)
+        {
+            string? id = GetDefaultEndpointId(enumerator, dataFlow, role);
+            if (string.IsNullOrWhiteSpace(id)) return null;
+            return new MicAudioEndpoint(id, GetEndpointFriendlyName(enumerator, id));
+        }
+
         private static string? GetDefaultEndpointId(IMMDeviceEnumerator enumerator, int dataFlow, ERole role)
         {
             IMMDevice? dev = null;
@@ -1280,6 +2225,9 @@ namespace StreamTweak
                             PcmFormatConverter.WaveFormatPcm,
                             Guid.Empty);
                     }
+
+                    if (IsKnownVirtualMicEndpointName(_endpoint.Name))
+                        EnsureSessionVolume(audioClient, _endpoint.Name, _log);
 
                     hr = audioClient.GetBufferSize(out uint bufferFrames);
                     if (hr < 0 || bufferFrames == 0)
@@ -1565,6 +2513,32 @@ namespace StreamTweak
         {
             [PreserveSig] int GetBuffer(uint numFramesRequested, out IntPtr ppData);
             [PreserveSig] int ReleaseBuffer(uint numFramesWritten, uint dwFlags);
+        }
+
+        [ComImport, Guid("C8ADBD64-E71E-48A0-A4DE-185C395CD317"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioCaptureClient
+        {
+            [PreserveSig] int GetBuffer(out IntPtr ppData, out uint pNumFramesToRead, out uint pdwFlags, out ulong pu64DevicePosition, out ulong pu64QPCPosition);
+            [PreserveSig] int ReleaseBuffer(uint numFramesRead);
+            [PreserveSig] int GetNextPacketSize(out uint pNumFramesInNextPacket);
+        }
+
+        [ComImport, Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface ISimpleAudioVolume
+        {
+            [PreserveSig] int SetMasterVolume(float fLevel, IntPtr EventContext);
+            [PreserveSig] int GetMasterVolume(out float pfLevel);
+            [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, IntPtr EventContext);
+            [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool pbMute);
+        }
+
+        [ComImport, Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioMeterInformation
+        {
+            [PreserveSig] int GetPeakValue(out float pfPeak);
+            [PreserveSig] int GetMeteringChannelCount(out uint pnChannelCount);
+            [PreserveSig] int GetChannelsPeakValues(uint u32ChannelCount, IntPtr afPeakValues);
+            [PreserveSig] int QueryHardwareSupport(out uint pdwHardwareSupportMask);
         }
 
         [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

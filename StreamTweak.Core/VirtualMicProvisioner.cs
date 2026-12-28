@@ -91,8 +91,8 @@ namespace StreamTweak
 
         private void Log(string message) => _log?.Invoke(message);
 
-        public VirtualMicProvisionResult Provision(bool allowVbCable, CancellationToken ct = default)
-            => ProvisionAsync(allowVbCable, ct).GetAwaiter().GetResult();
+        public VirtualMicProvisionResult Provision(bool allowVbCable, CancellationToken ct = default, bool forceVbCable = false)
+            => ProvisionAsync(allowVbCable, ct, forceVbCable).GetAwaiter().GetResult();
 
         private const int SteamMicTargetChannels = 2;
         private const int SteamMicTargetSampleRate = 48000;
@@ -197,8 +197,39 @@ namespace StreamTweak
         private static bool IsSteamMicName(string name) =>
             name.Contains("Steam Streaming Microphone", StringComparison.OrdinalIgnoreCase);
 
-        public async Task<VirtualMicProvisionResult> ProvisionAsync(bool allowVbCable, CancellationToken ct = default)
+        public async Task<VirtualMicProvisionResult> ProvisionAsync(bool allowVbCable, CancellationToken ct = default, bool forceVbCable = false)
         {
+            if (forceVbCable)
+            {
+                if (!allowVbCable)
+                    return new VirtualMicProvisionResult(
+                        VirtualMicProvisionStatus.Skipped,
+                        "VB-CABLE fallback is disabled.");
+
+                var existingCable = FindActiveVbCable();
+                if (existingCable != null)
+                    return new VirtualMicProvisionResult(
+                        VirtualMicProvisionStatus.AlreadyReady,
+                        $"VB-CABLE already active: {existingCable.Value.Name}",
+                        existingCable.Value.Name);
+
+                int enabledCable = 0;
+                try { enabledCable = _backend.TryEnableDisabledVirtualMic(); }
+                catch (Exception ex) { Log($"VirtualMic: TryEnableDisabledVirtualMic (VB-CABLE) failed: {ex.Message}"); }
+
+                if (enabledCable > 0)
+                {
+                    var enabledCableEp = await WaitForVirtualMicEndpointAsync(timeoutMs: 2000, ct, requireVbCable: true).ConfigureAwait(false);
+                    if (enabledCableEp != null)
+                        return new VirtualMicProvisionResult(
+                            VirtualMicProvisionStatus.EnabledExisting,
+                            $"Enabled disabled VB-CABLE: {enabledCableEp.Value.Name}",
+                            enabledCableEp.Value.Name);
+                }
+
+                return await InstallVbCableAsync(ct).ConfigureAwait(false);
+            }
+
             // Step 1: already active (still verify & fix Steam Streaming Microphone defaults).
             var existing = FindActiveVirtualMic();
             if (existing != null)
@@ -339,6 +370,11 @@ namespace StreamTweak
             }
 
             // Step 4: silent VB-CABLE fallback with mandatory Authenticode verification.
+            return await InstallVbCableAsync(ct).ConfigureAwait(false);
+        }
+
+        private async Task<VirtualMicProvisionResult> InstallVbCableAsync(CancellationToken ct)
+        {
             string? tempDir = null;
             try
             {
@@ -373,7 +409,7 @@ namespace StreamTweak
 
                 try { _backend.TryEnableDisabledVirtualMic(); }
                 catch (Exception ex) { Log($"VirtualMic: post-VB-CABLE TryEnableDisabledVirtualMic failed: {ex.Message}"); }
-                var cableEp = await WaitForVirtualMicEndpointAsync(timeoutMs: 5000, ct, retryEnableAtMs: 2500).ConfigureAwait(false);
+                var cableEp = await WaitForVirtualMicEndpointAsync(timeoutMs: 5000, ct, retryEnableAtMs: 2500, requireVbCable: true).ConfigureAwait(false);
                 if (cableEp != null)
                     return new VirtualMicProvisionResult(
                         VirtualMicProvisionStatus.InstalledVbCable,
@@ -414,12 +450,24 @@ namespace StreamTweak
             return WasapiMicBackend.FindKnownVirtualMicRenderEndpoint(renders, captures);
         }
 
+        private MicAudioEndpoint? FindActiveVbCable()
+        {
+            var renders = _backend.ListRenderEndpoints();
+            var captures = _backend.ListCaptureEndpoints();
+            var cable = renders.FirstOrDefault(e =>
+                WasapiMicBackend.IsVbCableRenderName(e.Name)
+                && WasapiMicBackend.FindPairedCaptureEndpoint(e.Name, captures) != null);
+            return string.IsNullOrEmpty(cable.Id) ? null : cable;
+        }
+
         private async Task<MicAudioEndpoint?> WaitForVirtualMicEndpointAsync(
             int timeoutMs,
             CancellationToken ct,
-            int retryEnableAtMs = -1)
+            int retryEnableAtMs = -1,
+            bool requireVbCable = false)
         {
-            var found = FindActiveVirtualMic();
+            MicAudioEndpoint? Find() => requireVbCable ? FindActiveVbCable() : FindActiveVirtualMic();
+            var found = Find();
             if (found != null) return found;
 
             const int stepMs = 250;
@@ -434,7 +482,7 @@ namespace StreamTweak
                     catch (Exception ex) { Log($"VirtualMic: retry TryEnableDisabledVirtualMic failed: {ex.Message}"); }
                 }
 
-                found = FindActiveVirtualMic();
+                found = Find();
                 if (found != null) return found;
             }
             return null;

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
@@ -231,7 +232,27 @@ namespace StreamTweak
         long PacketsDropped,
         long PlcFrames,
         string LastEvent = "",
-        string LastError = "");
+        string LastError = "",
+        long VoicePacketsRx = 0,
+        long KeepalivePacketsRx = 0,
+        long DecodedFrames = 0,
+        long DecodedNonSilentFrames = 0,
+        int DecodedPeakAbs = 0,
+        int DecodedRmsAbs = 0,
+        int RecentDecodedPeakAbs = 0,
+        int RecentDecodedRmsAbs = 0,
+        float? RenderPeak = null,
+        float? CapturePeak = null,
+        bool DefaultCaptureHijacked = false,
+        string HijackedByDevice = "",
+        string ExpectedCaptureDevice = "",
+        bool SonarRunning = false)
+    {
+        public bool ClientSilenceWarning =>
+            Active && VoicePacketsRx > MicShare.SilenceWarningMinVoicePackets && DecodedPeakAbs < MicShare.SilencePeakThreshold;
+        public double? DecodedPeakDbfs => DecodedPeakAbs > 0 ? MicShare.PeakAbsToDbfs(DecodedPeakAbs) : null;
+        public double? DecodedRmsDbfs => DecodedRmsAbs > 0 ? MicShare.PeakAbsToDbfs(DecodedRmsAbs) : null;
+    }
 
     /// <summary>
     /// Host side of encrypted client-to-host microphone passthrough over UDP 47997.
@@ -247,6 +268,17 @@ namespace StreamTweak
         public const int FrameSamples = WasapiMicBackend.PcmFrameSamples;
         public const int DefaultJitterBufferMs = MicJitterBuffer.DefaultDelayMs;
         public const int DefaultIdleTimeoutMs = 15_000;
+        public const int SilencePeakThreshold = 16;
+        public const long SilenceWarningMinVoicePackets = 100;
+        private const int DiagLogPeriodMs = 5_000;
+        private const int RecentPeakWindowMs = 500;
+        private const int RecentPeakDecayMs = 1_500;
+
+        public static double PeakAbsToDbfs(int peakAbs) =>
+            peakAbs <= 0 ? double.NegativeInfinity : 20.0 * Math.Log10(Math.Clamp(peakAbs, 1, 32767) / 32767.0);
+
+        public static string FormatPeakDbfs(int peakAbs) =>
+            peakAbs <= 0 ? "-inf dBFS" : $"{PeakAbsToDbfs(peakAbs).ToString("0.0", CultureInfo.InvariantCulture)} dBFS";
 
         public static bool Enabled { get; set; } = true;
         public static bool AutoSwitchDefaultMic { get; set; } = true;
@@ -262,7 +294,12 @@ namespace StreamTweak
         private sealed class ActiveSession
         {
             public required string ClientId;
+            public required string RenderDeviceId;
             public required string DeviceName;
+            public string CaptureDeviceId = "";
+            public string CaptureDeviceName = "";
+            public string ExpectedCaptureId = "";
+            public string ExpectedCaptureName = "";
             public required int Port;
             public required byte[] Key;
             public required byte[] Sid;
@@ -274,11 +311,30 @@ namespace StreamTweak
             public IDisposable? Sink;
             public DefaultCaptureSnapshot? SavedDefaultCapture;
             public MicReplayWindow Replay;
+            public long StartedMs;
+            public long LastDiagLogMs;
             public long LastPacketMs;
             public long InactiveStreamSinceMs;
             public long PacketsRx;
+            public long VoicePacketsRx;
+            public long KeepalivePacketsRx;
             public long PacketsDropped;
             public long DecodeDropped;
+            public long DecodedFrames;
+            public long DecodedNonSilentFrames;
+            public int DecodedPeakAbs;
+            public int DecodedRmsAbs;
+            public int RecentDecodedPeakAbs;
+            public int RecentDecodedRmsAbs;
+            public long RecentDecodedPeakMs;
+            public int LastRenderPeakBits = BitConverter.SingleToInt32Bits(float.NaN);
+            public int LastCapturePeakBits = BitConverter.SingleToInt32Bits(float.NaN);
+            public int MaxRenderPeakBits = BitConverter.SingleToInt32Bits(-1.0f);
+            public int MaxCapturePeakBits = BitConverter.SingleToInt32Bits(-1.0f);
+            public bool DefaultCaptureHijacked;
+            public string HijackedByDevice = "";
+            public bool SonarRunning;
+            public bool LoggedCaptureZeroNote;
             public Task? ReceiveTask;
             public string? EarlyFault;
             public int Stopped;
@@ -367,11 +423,22 @@ namespace StreamTweak
             ActiveSession? s;
             string lastEvent;
             string lastError;
+            bool hijacked = false;
+            string hijackedBy = "";
+            string expectedCap = "";
+            bool sonarRunning = false;
             lock (_lock)
             {
                 s = _active;
                 lastEvent = _lastEvent;
                 lastError = _lastError;
+                if (s != null)
+                {
+                    hijacked = s.DefaultCaptureHijacked;
+                    hijackedBy = s.HijackedByDevice;
+                    expectedCap = s.ExpectedCaptureName;
+                    sonarRunning = s.SonarRunning;
+                }
             }
 
             if (s == null)
@@ -380,6 +447,11 @@ namespace StreamTweak
             long dropped = Interlocked.Read(ref s.PacketsDropped)
                          + Interlocked.Read(ref s.DecodeDropped)
                          + s.Jitter.PacketsDropped;
+            long now = Environment.TickCount64;
+            bool recentFresh = now - Volatile.Read(ref s.RecentDecodedPeakMs) <= RecentPeakDecayMs;
+            int recentPeak = recentFresh ? Volatile.Read(ref s.RecentDecodedPeakAbs) : 0;
+            int recentRms = recentFresh ? Volatile.Read(ref s.RecentDecodedRmsAbs) : 0;
+
             return new MicStatusSnapshot(
                 Enabled,
                 true,
@@ -390,7 +462,99 @@ namespace StreamTweak
                 dropped,
                 s.Jitter.PlcFrames,
                 lastEvent,
-                lastError);
+                lastError,
+                Interlocked.Read(ref s.VoicePacketsRx),
+                Interlocked.Read(ref s.KeepalivePacketsRx),
+                Interlocked.Read(ref s.DecodedFrames),
+                Interlocked.Read(ref s.DecodedNonSilentFrames),
+                Volatile.Read(ref s.DecodedPeakAbs),
+                Volatile.Read(ref s.DecodedRmsAbs),
+                recentPeak,
+                recentRms,
+                ReadNullablePeak(Volatile.Read(ref s.LastRenderPeakBits)),
+                ReadNullablePeak(Volatile.Read(ref s.LastCapturePeakBits)),
+                hijacked,
+                hijackedBy,
+                expectedCap,
+                sonarRunning);
+        }
+
+        public LoopbackTestResult RunLoopbackSelfTest(string? preferredDevice = null)
+        {
+            lock (_startLock)
+            {
+                lock (_lock)
+                {
+                    if (_disposed || _active != null)
+                    {
+                        return new LoopbackTestResult(
+                            LoopbackTestStatus.RejectedActiveSession,
+                            "",
+                            "",
+                            0f,
+                            null,
+                            0,
+                            "Stop the active microphone session before running the loopback test.");
+                    }
+                }
+
+                string target = preferredDevice ?? TargetDevice;
+                var renders = _backend.ListRenderEndpoints();
+                var captures = _backend.ListCaptureEndpoints();
+                MicAudioEndpoint? endpoint = ResolveVirtualMicEndpoint(target, renders, captures)
+                    ?? ResolveVirtualMicEndpoint(target, renders);
+                if (endpoint == null)
+                {
+                    return new LoopbackTestResult(
+                        LoopbackTestStatus.MissingVirtualMic,
+                        "",
+                        "",
+                        0f,
+                        null,
+                        0,
+                        "No virtual microphone found. Install Steam Streaming Microphone or VB-CABLE.");
+                }
+
+                if (!WasapiMicBackend.IsKnownVirtualMicEndpointName(endpoint.Value.Name))
+                {
+                    DebugLogger.Log($"MicShare: loopback self-test blocked for non-virtual device '{endpoint.Value.Name}'");
+                    return new LoopbackTestResult(
+                        LoopbackTestStatus.RejectedNonVirtual,
+                        endpoint.Value.Name,
+                        "",
+                        0f,
+                        null,
+                        0,
+                        "Loopback test is only allowed for Steam Streaming Microphone or VB-CABLE.");
+                }
+
+                var pairedCapture = WasapiMicBackend.FindPairedCaptureEndpoint(endpoint.Value.Name, captures);
+                if (pairedCapture == null)
+                {
+                    return new LoopbackTestResult(
+                        LoopbackTestStatus.MissingPairedCapture,
+                        endpoint.Value.Name,
+                        "",
+                        0f,
+                        null,
+                        0,
+                        $"No paired capture microphone found for '{endpoint.Value.Name}'.");
+                }
+
+                if (!WasapiMicBackend.IsKnownVirtualMicEndpointName(pairedCapture.Value.Name))
+                {
+                    return new LoopbackTestResult(
+                        LoopbackTestStatus.RejectedNonVirtual,
+                        endpoint.Value.Name,
+                        pairedCapture.Value.Name,
+                        0f,
+                        null,
+                        0,
+                        "Loopback test is only allowed for Steam Streaming Microphone or VB-CABLE.");
+                }
+
+                return _backend.RunLoopbackTest(endpoint.Value, pairedCapture.Value);
+            }
         }
 
         public string HandleStart(string clientId, Func<byte[], string?> wrapForClient)
@@ -542,10 +706,24 @@ namespace StreamTweak
                 gcm = new AesGcm(key, MicCrypto.TagSize);
                 cts = new CancellationTokenSource();
 
+                var captures = _backend.ListCaptureEndpoints();
+                var pairedCapture = WasapiMicBackend.FindPairedCaptureEndpoint(endpoint.Name, captures);
+
+                // Strictly unmute/normalize levels only for known virtual microphones, never physical speakers.
+                if (WasapiMicBackend.IsKnownVirtualMicEndpointName(endpoint.Name))
+                    _backend.EnsureVirtualMicLevels(endpoint, pairedCapture);
+
+                DefaultCaptureState prevDefault = _backend.GetDefaultCaptureState();
+                bool sonarRunning = _backend.IsSonarRunning();
+                long nowMs = Environment.TickCount64;
+
                 session = new ActiveSession
                 {
                     ClientId = clientId,
+                    RenderDeviceId = endpoint.Id,
                     DeviceName = endpoint.Name,
+                    CaptureDeviceId = pairedCapture?.Id ?? "",
+                    CaptureDeviceName = pairedCapture?.Name ?? "",
                     Port = boundPort,
                     Key = key,
                     Sid = sid,
@@ -554,7 +732,10 @@ namespace StreamTweak
                     Decoder = decoder,
                     Jitter = jitter,
                     Cts = cts,
-                    LastPacketMs = Environment.TickCount64,
+                    StartedMs = nowMs,
+                    LastDiagLogMs = nowMs,
+                    LastPacketMs = nowMs,
+                    SonarRunning = sonarRunning,
                 };
 
                 var created = session;
@@ -616,11 +797,18 @@ namespace StreamTweak
                 string activeEvent = "Active: streaming (auto-switch off)";
                 if (AutoSwitchDefaultMic)
                 {
-                    var capture = WasapiMicBackend.FindPairedCaptureEndpoint(
-                        endpoint.Name, _backend.ListCaptureEndpoints());
-                    if (capture != null)
+                    if (pairedCapture != null)
                     {
-                        var snapshot = _backend.SwitchDefaultCaptureTo(capture.Value.Id);
+                        lock (_lock)
+                        {
+                            if (ReferenceEquals(_active, created) && Volatile.Read(ref created.Stopped) == 0)
+                            {
+                                created.ExpectedCaptureId = pairedCapture.Value.Id;
+                                created.ExpectedCaptureName = pairedCapture.Value.Name;
+                            }
+                        }
+
+                        var snapshot = _backend.SwitchDefaultCaptureTo(pairedCapture.Value.Id);
                         if (snapshot != null)
                         {
                             bool restoreNow;
@@ -654,6 +842,19 @@ namespace StreamTweak
                     }
                 }
 
+                EndpointDiagnosticSnapshot? renderDiag = _backend.InspectEndpoint(endpoint.Id);
+                EndpointDiagnosticSnapshot? captureDiag = pairedCapture != null ? _backend.InspectEndpoint(pairedCapture.Value.Id) : null;
+                string prevDefaultName = prevDefault.Console?.Name ?? prevDefault.Communications?.Name ?? "none";
+                string targetCaptureName = AutoSwitchDefaultMic && pairedCapture != null
+                    ? pairedCapture.Value.Name
+                    : "(auto-switch off)";
+
+                DebugLogger.Log(
+                    $"MicShare: diag start — render='{endpoint.Name}' fmt={renderDiag?.Format?.ToString() ?? "?"} " +
+                    $"excl={renderDiag?.ExclusiveAllowed?.ToString() ?? "?"} vol=({FormatVolumeDiag(renderDiag?.Volume)}) | " +
+                    $"capture='{(pairedCapture?.Name ?? "none")}' fmt={captureDiag?.Format?.ToString() ?? "?"} " +
+                    $"excl={captureDiag?.ExclusiveAllowed?.ToString() ?? "?"} vol=({FormatVolumeDiag(captureDiag?.Volume)}) | " +
+                    $"default='{prevDefaultName}' -> '{targetCaptureName}' | sonarRunning={sonarRunning}");
                 DebugLogger.Log($"MicShare: started for {clientId} on UDP {boundPort} -> '{endpoint.Name}'");
 
                 return JsonSerializer.Serialize(new
@@ -717,6 +918,10 @@ namespace StreamTweak
         public string HandleStatus()
         {
             var s = GetStatusSnapshot();
+            double? peakDbfs = s.DecodedPeakDbfs is { } pd && double.IsFinite(pd) ? Math.Round(pd, 1) : null;
+            double? rmsDbfs = s.DecodedRmsDbfs is { } rd && double.IsFinite(rd) ? Math.Round(rd, 1) : null;
+            float? renderPeak = s.RenderPeak is { } rp && float.IsFinite(rp) ? rp : null;
+            float? capturePeak = s.CapturePeak is { } cp && float.IsFinite(cp) ? cp : null;
             return JsonSerializer.Serialize(new
             {
                 v = 1,
@@ -727,8 +932,24 @@ namespace StreamTweak
                 device = s.DeviceName,
                 port = s.Port,
                 packetsRx = s.PacketsRx,
+                voicePacketsRx = s.VoicePacketsRx,
+                keepalivePacketsRx = s.KeepalivePacketsRx,
                 packetsDropped = s.PacketsDropped,
                 plcFrames = s.PlcFrames,
+                decodedFrames = s.DecodedFrames,
+                decodedNonSilentFrames = s.DecodedNonSilentFrames,
+                decodedPeakAbs = s.DecodedPeakAbs,
+                decodedPeakDbfs = peakDbfs,
+                decodedRmsAbs = s.DecodedRmsAbs,
+                decodedRmsDbfs = rmsDbfs,
+                recentDecodedPeakAbs = s.RecentDecodedPeakAbs,
+                recentDecodedRmsAbs = s.RecentDecodedRmsAbs,
+                renderPeak,
+                capturePeak,
+                clientSilenceWarning = s.ClientSilenceWarning,
+                defaultCaptureHijacked = s.DefaultCaptureHijacked,
+                hijackedByDevice = s.HijackedByDevice,
+                sonarRunning = s.SonarRunning,
                 lastEvent = s.LastEvent,
                 lastError = s.LastError,
             });
@@ -804,6 +1025,23 @@ namespace StreamTweak
                 }
                 if (decoded < pcmOut.Length)
                     pcmOut.Slice(decoded).Clear();
+
+                var (framePeak, frameRms) = PcmFormatConverter.ComputePeakAndRmsAbs(pcmOut.Slice(0, decoded));
+                Interlocked.Increment(ref session.DecodedFrames);
+                if (framePeak >= SilencePeakThreshold)
+                    Interlocked.Increment(ref session.DecodedNonSilentFrames);
+                UpdateMax(ref session.DecodedPeakAbs, framePeak);
+                UpdateMax(ref session.DecodedRmsAbs, frameRms);
+
+                long now = Environment.TickCount64;
+                int prevRecent = Volatile.Read(ref session.RecentDecodedPeakAbs);
+                long prevRecentMs = Volatile.Read(ref session.RecentDecodedPeakMs);
+                if (framePeak >= prevRecent || now - prevRecentMs >= RecentPeakWindowMs)
+                {
+                    Volatile.Write(ref session.RecentDecodedPeakAbs, framePeak);
+                    Volatile.Write(ref session.RecentDecodedRmsAbs, frameRms);
+                    Volatile.Write(ref session.RecentDecodedPeakMs, now);
+                }
                 return true;
             }
             catch
@@ -839,6 +1077,10 @@ namespace StreamTweak
                     }
 
                     Interlocked.Increment(ref session.PacketsRx);
+                    if (flags == MicCrypto.FlagKeepalive)
+                        Interlocked.Increment(ref session.KeepalivePacketsRx);
+                    else
+                        Interlocked.Increment(ref session.VoicePacketsRx);
                     Volatile.Write(ref session.LastPacketMs, Environment.TickCount64);
                     session.Jitter.Push(seq, flags == MicCrypto.FlagKeepalive, plainBuf.AsSpan(0, plainLen));
                 }
@@ -873,28 +1115,203 @@ namespace StreamTweak
                 }
 
                 var probe = IsStreamActiveProvider;
-                if (probe == null) return;
-
-                bool streamLive = true;
-                try { streamLive = probe(); } catch { streamLive = true; }
-
-                if (streamLive)
+                if (probe != null)
                 {
-                    Volatile.Write(ref current.InactiveStreamSinceMs, 0);
-                    return;
+                    bool streamLive = true;
+                    try { streamLive = probe(); } catch { streamLive = true; }
+
+                    if (streamLive)
+                    {
+                        Volatile.Write(ref current.InactiveStreamSinceMs, 0);
+                    }
+                    else
+                    {
+                        long since = Volatile.Read(ref current.InactiveStreamSinceMs);
+                        if (since == 0)
+                        {
+                            Volatile.Write(ref current.InactiveStreamSinceMs, now);
+                        }
+                        else if (now - since >= _streamGoneGraceMs)
+                        {
+                            StopIfSame(current, "stream inactive");
+                            return;
+                        }
+                    }
                 }
 
-                long since = Volatile.Read(ref current.InactiveStreamSinceMs);
-                if (since == 0)
-                    Volatile.Write(ref current.InactiveStreamSinceMs, now);
-                else if (now - since >= _streamGoneGraceMs)
-                    StopIfSame(current, "stream inactive");
+                PollSessionDiagnostics(current, now);
             }
             finally
             {
                 Volatile.Write(ref _sweepRunning, 0);
             }
         }
+
+        private void PollSessionDiagnostics(ActiveSession session, long now)
+        {
+            float? renderPeak = null;
+            float? capturePeak = null;
+            try { renderPeak = _backend.ReadEndpointPeak(session.RenderDeviceId); } catch { }
+            if (!string.IsNullOrEmpty(session.CaptureDeviceId))
+            {
+                try { capturePeak = _backend.ReadEndpointPeak(session.CaptureDeviceId); } catch { }
+            }
+            UpdatePeakBits(ref session.LastRenderPeakBits, ref session.MaxRenderPeakBits, renderPeak);
+            UpdatePeakBits(ref session.LastCapturePeakBits, ref session.MaxCapturePeakBits, capturePeak);
+
+            bool stateChanged = false;
+            string expectedId;
+            string expectedName;
+            lock (_lock)
+            {
+                if (!ReferenceEquals(_active, session) || Volatile.Read(ref session.Stopped) != 0)
+                    return;
+                expectedId = session.ExpectedCaptureId;
+                expectedName = session.ExpectedCaptureName;
+            }
+
+            string currentDefaultName = expectedName;
+            bool hijackedNow = false;
+            if (AutoSwitchDefaultMic && !string.IsNullOrEmpty(expectedId))
+            {
+                DefaultCaptureState def = default;
+                try { def = _backend.GetDefaultCaptureState(); } catch { }
+
+                MicAudioEndpoint? hijacker = null;
+                if (def.Console != null && !string.Equals(def.Console.Value.Id, expectedId, StringComparison.OrdinalIgnoreCase))
+                    hijacker = def.Console.Value;
+                else if (def.Communications != null && !string.Equals(def.Communications.Value.Id, expectedId, StringComparison.OrdinalIgnoreCase))
+                    hijacker = def.Communications.Value;
+
+                bool sonarRunning = false;
+                if (hijacker != null)
+                {
+                    try { sonarRunning = _backend.IsSonarRunning(); } catch { }
+                }
+
+                lock (_lock)
+                {
+                    if (!ReferenceEquals(_active, session) || Volatile.Read(ref session.Stopped) != 0)
+                        return;
+
+                    if (hijacker != null)
+                    {
+                        hijackedNow = true;
+                        currentDefaultName = hijacker.Value.Name;
+                        if (!session.DefaultCaptureHijacked ||
+                            !string.Equals(session.HijackedByDevice, hijacker.Value.Name, StringComparison.Ordinal))
+                        {
+                            DebugLogger.Log(
+                                $"MicShare: default capture hijacked — expected '{expectedName}', now '{hijacker.Value.Name}' (sonarRunning={sonarRunning})");
+                            stateChanged = true;
+                        }
+                        session.DefaultCaptureHijacked = true;
+                        session.HijackedByDevice = hijacker.Value.Name;
+                        session.SonarRunning = sonarRunning;
+                    }
+                    else if (session.DefaultCaptureHijacked)
+                    {
+                        session.DefaultCaptureHijacked = false;
+                        session.HijackedByDevice = "";
+                        DebugLogger.Log($"MicShare: default capture back on '{expectedName}'");
+                        stateChanged = true;
+                    }
+                }
+            }
+            else if (string.IsNullOrEmpty(currentDefaultName))
+            {
+                currentDefaultName = "(auto-switch off)";
+            }
+
+            if (stateChanged)
+                StateChanged?.Invoke();
+
+            long nonSilent = Interlocked.Read(ref session.DecodedNonSilentFrames);
+            int peakAbs = Volatile.Read(ref session.DecodedPeakAbs);
+            if (nonSilent >= 50 &&
+                peakAbs >= 64 &&
+                now - session.StartedMs >= DiagLogPeriodMs &&
+                renderPeak is >= 0.005f &&
+                capturePeak is <= 0.0005f)
+            {
+                bool logNote = false;
+                lock (_lock)
+                {
+                    if (!session.LoggedCaptureZeroNote && ReferenceEquals(_active, session))
+                    {
+                        session.LoggedCaptureZeroNote = true;
+                        logNote = true;
+                    }
+                }
+                if (logNote)
+                {
+                    DebugLogger.Log(
+                        "MicShare: diag note — decoded/render audio is active, capturePeak=0.000 " +
+                        "(no app recording or virtual loopback driver silent; run Test loopback when idle)");
+                }
+            }
+
+            if (now - Volatile.Read(ref session.LastDiagLogMs) >= DiagLogPeriodMs)
+            {
+                Volatile.Write(ref session.LastDiagLogMs, now);
+                long voice = Interlocked.Read(ref session.VoicePacketsRx);
+                long ka = Interlocked.Read(ref session.KeepalivePacketsRx);
+                long drop = Interlocked.Read(ref session.PacketsDropped)
+                          + Interlocked.Read(ref session.DecodeDropped)
+                          + session.Jitter.PacketsDropped;
+                long decoded = Interlocked.Read(ref session.DecodedFrames);
+                int rmsAbs = Volatile.Read(ref session.DecodedRmsAbs);
+                bool recentFresh = now - Volatile.Read(ref session.RecentDecodedPeakMs) <= RecentPeakDecayMs;
+                int recentPeak = recentFresh ? Volatile.Read(ref session.RecentDecodedPeakAbs) : 0;
+                int recentRms = recentFresh ? Volatile.Read(ref session.RecentDecodedRmsAbs) : 0;
+
+                DebugLogger.Log(
+                    $"MicShare: diag 5s — voice={voice}, keepalive={ka}, drop={drop}, plc={session.Jitter.PlcFrames}, " +
+                    $"decoded={decoded} (nonSilent={nonSilent}), peak={peakAbs} ({FormatPeakDbfs(peakAbs)}), " +
+                    $"rms={rmsAbs} ({FormatPeakDbfs(rmsAbs)}), recentPeak={recentPeak}, recentRms={recentRms}, " +
+                    $"renderPeak={FormatMeter(renderPeak)}, capturePeak={FormatMeter(capturePeak)}, " +
+                    $"default='{currentDefaultName}', hijacked={hijackedNow}");
+            }
+        }
+
+        private static void UpdateMax(ref int target, int value)
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref target);
+                if (value <= current) return;
+                if (Interlocked.CompareExchange(ref target, value, current) == current) return;
+            }
+        }
+
+        private static void UpdatePeakBits(ref int lastBits, ref int maxBits, float? value)
+        {
+            if (!value.HasValue || !float.IsFinite(value.Value)) return;
+            float clamped = Math.Clamp(value.Value, 0f, 1f);
+            int bits = BitConverter.SingleToInt32Bits(clamped);
+            Volatile.Write(ref lastBits, bits);
+            while (true)
+            {
+                int currentBits = Volatile.Read(ref maxBits);
+                float current = BitConverter.Int32BitsToSingle(currentBits);
+                if (clamped <= current) return;
+                if (Interlocked.CompareExchange(ref maxBits, bits, currentBits) == currentBits) return;
+            }
+        }
+
+        private static float? ReadNullablePeak(int bits)
+        {
+            float v = BitConverter.Int32BitsToSingle(bits);
+            return float.IsFinite(v) && v >= 0f ? v : null;
+        }
+
+        private static string FormatMeter(float? peak) =>
+            peak.HasValue && float.IsFinite(peak.Value)
+                ? peak.Value.ToString("0.000", CultureInfo.InvariantCulture)
+                : "n/a";
+
+        private static string FormatVolumeDiag(AudioVolumeLevel? vol) =>
+            vol.HasValue ? WasapiMicBackend.FormatVolumeLevel(vol.Value) : "n/a";
 
         private void TearDown(ActiveSession session, string reason, bool updateDiagnostic = true, bool isFault = false)
         {
@@ -935,10 +1352,25 @@ namespace StreamTweak
             CryptographicOperations.ZeroMemory(session.Sid);
 
             long rx = Interlocked.Read(ref session.PacketsRx);
+            long voice = Interlocked.Read(ref session.VoicePacketsRx);
+            long ka = Interlocked.Read(ref session.KeepalivePacketsRx);
             long drop = Interlocked.Read(ref session.PacketsDropped)
                       + Interlocked.Read(ref session.DecodeDropped)
                       + session.Jitter.PacketsDropped;
-            DebugLogger.Log($"MicShare: stopped for {session.ClientId} ({reason}) — rx={rx}, dropped={drop}, plc={session.Jitter.PlcFrames}");
+            long decoded = Interlocked.Read(ref session.DecodedFrames);
+            long nonSilent = Interlocked.Read(ref session.DecodedNonSilentFrames);
+            int peakAbs = Volatile.Read(ref session.DecodedPeakAbs);
+            int rmsAbs = Volatile.Read(ref session.DecodedRmsAbs);
+            float? maxRenderPeak = ReadNullablePeak(Volatile.Read(ref session.MaxRenderPeakBits));
+            float? maxCapturePeak = ReadNullablePeak(Volatile.Read(ref session.MaxCapturePeakBits));
+            bool hijacked;
+            lock (_lock) hijacked = session.DefaultCaptureHijacked;
+            DebugLogger.Log(
+                $"MicShare: stopped for {session.ClientId} ({reason}) — rx={rx} (voice={voice}, keepalive={ka}), " +
+                $"dropped={drop}, plc={session.Jitter.PlcFrames}, decoded={decoded} (nonSilent={nonSilent}), " +
+                $"peak={peakAbs} ({FormatPeakDbfs(peakAbs)}), rms={rmsAbs} ({FormatPeakDbfs(rmsAbs)}), " +
+                $"maxRenderPeak={FormatMeter(maxRenderPeak)}, maxCapturePeak={FormatMeter(maxCapturePeak)}, " +
+                $"defaultHijacked={hijacked}");
         }
 
         private void OnProcessExit(object? sender, EventArgs e)

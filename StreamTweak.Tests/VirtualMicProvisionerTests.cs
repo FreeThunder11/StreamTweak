@@ -84,6 +84,15 @@ namespace StreamTweak.Tests
                     SteamConfig = SteamConfig with { CaptureGainDb = targetDb };
                 return true;
             }
+
+            public VirtualMicVolumeReport EnsureVirtualMicLevels(MicAudioEndpoint renderEndpoint, MicAudioEndpoint? captureEndpoint) =>
+                new(false, default, default, null, null);
+            public EndpointDiagnosticSnapshot? InspectEndpoint(string deviceId) => null;
+            public float? ReadEndpointPeak(string deviceId) => null;
+            public DefaultCaptureState GetDefaultCaptureState() => default;
+            public bool IsSonarRunning() => false;
+            public LoopbackTestResult RunLoopbackTest(MicAudioEndpoint renderEndpoint, MicAudioEndpoint captureEndpoint) =>
+                new(LoopbackTestStatus.Failed, renderEndpoint.Name, captureEndpoint.Name, 0f, null, 0, "not supported");
         }
 
         private static SteamMicConfigState ReadySteamConfig(string rId = "r-steam", string cId = "c-steam")
@@ -854,6 +863,57 @@ namespace StreamTweak.Tests
             {
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
+        }
+
+        [Fact]
+        public async Task Provision_ForceVbCable_InstallsVbCableEvenWhenSteamMicAlreadyReady()
+        {
+            var backend = new FakeMicBackend { SteamConfig = ReadySteamConfig() };
+            backend.RenderEndpoints.Add(new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)"));
+            backend.CaptureEndpoints.Add(new MicAudioEndpoint("c-steam", "Microphone (Steam Streaming Microphone)"));
+
+            var platform = new FakePlatform
+            {
+                OnDownloadVbCable = (_, dest, _) =>
+                {
+                    WriteValidZip(dest, ("VBCABLE_Setup_x64.exe", new byte[] { 0x4D, 0x5A }));
+                    return Task.CompletedTask;
+                },
+                OnVerifySignature = (_, _) => (true, "O=VB-Audio Software"),
+                OnRunInstaller = (_, args, _) =>
+                {
+                    Assert.Equal("-h -i", args);
+                    backend.RenderEndpoints.Add(new MicAudioEndpoint("r-cable", "CABLE Input (VB-Audio Virtual Cable)"));
+                    backend.CaptureEndpoints.Add(new MicAudioEndpoint("c-cable", "CABLE Output (VB-Audio Virtual Cable)"));
+                    return 0;
+                },
+            };
+
+            var res = await new VirtualMicProvisioner(backend, platform).ProvisionAsync(allowVbCable: true, forceVbCable: true);
+            Assert.Equal(VirtualMicProvisionStatus.InstalledVbCable, res.Status);
+            Assert.Equal(0, res.ExitCode);
+            Assert.Equal(1, platform.DownloadCalls);
+            Assert.Equal(1, platform.RunInstallerCalls);
+            Assert.Equal(0, platform.InstallSteamCalls);
+            Assert.Single(platform.DeletedDirs);
+        }
+
+        [Fact]
+        public async Task Provision_ForceVbCable_WhenVbCableAlreadyActive_ReturnsAlreadyReady()
+        {
+            var backend = new FakeMicBackend();
+            backend.RenderEndpoints.Add(new MicAudioEndpoint("r-steam", "Speakers (Steam Streaming Microphone)"));
+            backend.CaptureEndpoints.Add(new MicAudioEndpoint("c-steam", "Microphone (Steam Streaming Microphone)"));
+            backend.RenderEndpoints.Add(new MicAudioEndpoint("r-cable", "CABLE Input (VB-Audio Virtual Cable)"));
+            backend.CaptureEndpoints.Add(new MicAudioEndpoint("c-cable", "CABLE Output (VB-Audio Virtual Cable)"));
+            var platform = new FakePlatform();
+
+            var res = await new VirtualMicProvisioner(backend, platform).ProvisionAsync(allowVbCable: true, forceVbCable: true);
+            Assert.Equal(VirtualMicProvisionStatus.AlreadyReady, res.Status);
+            Assert.Equal(0, res.ExitCode);
+            Assert.Equal("CABLE Input (VB-Audio Virtual Cable)", res.DeviceName);
+            Assert.Equal(0, platform.DownloadCalls);
+            Assert.Equal(0, platform.RunInstallerCalls);
         }
     }
 }
