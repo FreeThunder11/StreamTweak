@@ -270,7 +270,7 @@ namespace StreamTweak
             int frameBytes = checked(channels * bytesPerSample);
             int required = checked(monoLen * frameBytes);
             if (dstLen < required)
-                throw new ArgumentException($"Destination buffer too small ({dstLen} < {required} bytes).", nameof(dst));
+                throw new ArgumentException($"Destination buffer too small ({dstLen} < {required} bytes).", "dst");
             return frameBytes;
         }
     }
