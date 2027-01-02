@@ -320,13 +320,11 @@ namespace StreamTweak
         {
             string folderName = Path.GetFileName(installDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
             foreach (string known in KnownAppNames)
-                if (folderName.Equals(known, StringComparison.OrdinalIgnoreCase))
+            {
+                if (folderName.Equals(known, StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrWhiteSpace(displayName) && displayName.Contains(known, StringComparison.OrdinalIgnoreCase)))
                     return known;
-
-            if (!string.IsNullOrWhiteSpace(displayName))
-                foreach (string known in KnownAppNames)
-                    if (displayName.Contains(known, StringComparison.OrdinalIgnoreCase))
-                        return known;
+            }
 
             return serviceName.StartsWith("Apollo", StringComparison.OrdinalIgnoreCase)
                 || serviceName.StartsWith("Vibepollo", StringComparison.OrdinalIgnoreCase)
