@@ -760,7 +760,7 @@ namespace StreamTweak
                     return 0;
                 }
 
-                var softBitmap = await decoder.GetSoftwareBitmapAsync();
+                using var softBitmap = await decoder.GetSoftwareBitmapAsync();
 
                 using var outFile = File.Create(tempPath);
                 using var outRas = outFile.AsRandomAccessStream();

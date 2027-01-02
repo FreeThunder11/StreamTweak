@@ -164,6 +164,7 @@ namespace StreamTweak
         // delegate would crash the process on the next sleep.
         private static PowerCallback? _powerCallback;
         private static Action<string>? _powerSink;
+        private static IntPtr _powerRecipient;
         private static IntPtr _powerNotifyHandle;
 
         private static void RegisterPowerTrace(Action<string> sink)
@@ -188,16 +189,29 @@ namespace StreamTweak
                 Callback = Marshal.GetFunctionPointerForDelegate(_powerCallback),
                 Context = IntPtr.Zero,
             };
-            uint rc = PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, ref p, out _powerNotifyHandle);
+            _powerRecipient = Marshal.AllocHGlobal(Marshal.SizeOf<DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS>());
+            Marshal.StructureToPtr(p, _powerRecipient, false);
+            uint rc = PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, _powerRecipient, out _powerNotifyHandle);
             if (rc != ERROR_SUCCESS)
+            {
+                Marshal.FreeHGlobal(_powerRecipient);
+                _powerRecipient = IntPtr.Zero;
                 DebugLogger.Log($"[Power] suspend/resume notification not registered (rc {rc})");
+            }
         }
 
         private static void UnregisterPowerTrace()
         {
-            if (_powerNotifyHandle == IntPtr.Zero) return;
-            try { PowerUnregisterSuspendResumeNotification(_powerNotifyHandle); } catch { }
-            _powerNotifyHandle = IntPtr.Zero;
+            if (_powerNotifyHandle != IntPtr.Zero)
+            {
+                try { PowerUnregisterSuspendResumeNotification(_powerNotifyHandle); } catch { }
+                _powerNotifyHandle = IntPtr.Zero;
+            }
+            if (_powerRecipient != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(_powerRecipient);
+                _powerRecipient = IntPtr.Zero;
+            }
         }
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -212,7 +226,7 @@ namespace StreamTweak
 
         [DllImport("powrprof.dll")]
         private static extern uint PowerRegisterSuspendResumeNotification(uint flags,
-            ref DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS recipient, out IntPtr registrationHandle);
+            IntPtr recipient, out IntPtr registrationHandle);
 
         [DllImport("powrprof.dll")]
         private static extern uint PowerUnregisterSuspendResumeNotification(IntPtr registrationHandle);

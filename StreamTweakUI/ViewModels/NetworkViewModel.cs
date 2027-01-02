@@ -236,11 +236,6 @@ namespace StreamTweak.ViewModels
 
             AppStateService.Instance.LinkSpeedChanged += OnLinkSpeedChanged;
             RefreshLinkState();
-
-            // Tailscale detection is synchronous (just iterates NetworkInterface).
-            // Run once at construction and expose the result; the user can refresh
-            // by navigating away and back.
-            RefreshTailscale();
         }
 
         // ── Public API ────────────────────────────────────────────────────────

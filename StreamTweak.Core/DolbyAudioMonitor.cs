@@ -17,6 +17,7 @@ namespace StreamTweak
         private const int RetryIntervalSec = 5;
         private const int MaxRetryAttempts = 36; // 36 × 5 s = 3 min of retrying after the initial 10 s wait
 
+        private readonly object _ctsLock = new();
         private CancellationTokenSource? _cts;
         private volatile bool _activatedThisSession;
 
@@ -54,11 +55,17 @@ namespace StreamTweak
         public void OnStreamingStarted(bool isRetrospective = false)
         {
             if (!IsEnabled || _activatedThisSession) return;
-            _cts?.Cancel();
-            _cts?.Dispose();
-            _cts = new CancellationTokenSource();
+            CancellationToken token;
+            lock (_ctsLock)
+            {
+                _cts?.Cancel();
+                _cts?.Dispose();
+                var cts = new CancellationTokenSource();
+                _cts = cts;
+                token = cts.Token;
+            }
             int waitSeconds = isRetrospective ? 5 : WaitSeconds;
-            _ = Task.Run(() => DelayedEnableSpatialAudioAsync(_cts.Token, waitSeconds));
+            _ = Task.Run(() => DelayedEnableSpatialAudioAsync(token, waitSeconds));
             NotifyStatus(isRetrospective
                 ? $"Active session detected — activating in {waitSeconds}s…"
                 : $"Stream detected — waiting {waitSeconds}s…");
@@ -74,9 +81,12 @@ namespace StreamTweak
 
         private void CancelPending()
         {
-            _cts?.Cancel();
-            _cts?.Dispose();
-            _cts = null;
+            lock (_ctsLock)
+            {
+                _cts?.Cancel();
+                _cts?.Dispose();
+                _cts = null;
+            }
         }
 
         // ─── Delayed activation ───────────────────────────────────────────────

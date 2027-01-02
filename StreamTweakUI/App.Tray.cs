@@ -81,7 +81,7 @@ namespace StreamTweak
         {
             if (_trayIcon == null) return;
 
-            var (mbps, connected) = GetCurrentSpeed();
+            var (adapter, mbps, connected) = GetCurrentSpeed();
             string speedText = !connected  ? "Unknown"
                 : mbps <= 0                ? "Negotiating…"
                 : mbps >= 1000             ? $"{mbps / 1000.0:0.##} Gbps"
@@ -101,7 +101,6 @@ namespace StreamTweak
 
             // Windows caps a tray tooltip at 127 characters: a long adapter name gives way first.
             string streaming = _trayStreamingActive ? "Streaming: active" : "Streaming: inactive";
-            string adapter = _adapterName;
             int room = 127 - ("StreamTweak\n".Length + $": {speedText}\n".Length + streaming.Length + pads.Length);
             if (adapter.Length > room) adapter = room > 1 ? adapter[..(room - 1)] + "…" : "";
             string tip = $"StreamTweak\n{adapter}: {speedText}\n{streaming}{pads}";
@@ -115,7 +114,7 @@ namespace StreamTweak
             for (int i = 0; i < 15; i++)
             {
                 await Task.Delay(1000);
-                var (_, connected) = GetCurrentSpeed();
+                var (_, _, connected) = GetCurrentSpeed();
                 if (!connected) continue;
                 _dispatcher.TryEnqueue(RefreshTrayTooltip);
                 break;

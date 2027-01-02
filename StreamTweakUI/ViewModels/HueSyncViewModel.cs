@@ -97,23 +97,34 @@ namespace StreamTweak.ViewModels
 
         public void Start(DispatcherQueue dq)
         {
+            if (_timer != null) return;
             _dq = dq;
             _gate.Changed += OnGateChanged;
+            AppStateService.Instance.MainWindowVisibilityChanged += OnWindowVisibilityChanged;
             _timer = dq.CreateTimer();
             _timer.Interval = TimeSpan.FromSeconds(5);
-            _timer.Tick += (_, _) => Refresh();
+            _timer.Tick += (_, _) => { if (AppStateService.Instance.IsMainWindowVisible) Refresh(); };
             _timer.Start();
-            Refresh();
+            if (AppStateService.Instance.IsMainWindowVisible) Refresh();
         }
 
         public void Stop()
         {
             _gate.Changed -= OnGateChanged;
+            AppStateService.Instance.MainWindowVisibilityChanged -= OnWindowVisibilityChanged;
             _timer?.Stop();
             _timer = null;
         }
 
-        private void OnGateChanged() => _dq?.TryEnqueue(Refresh);
+        private void OnWindowVisibilityChanged(object? sender, bool visible)
+        {
+            if (visible) _dq?.TryEnqueue(Refresh);
+        }
+
+        private void OnGateChanged()
+        {
+            if (AppStateService.Instance.IsMainWindowVisible) _dq?.TryEnqueue(Refresh);
+        }
 
         public async void Pair() => await _gate.PairAsync();
 

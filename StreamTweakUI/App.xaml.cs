@@ -35,7 +35,14 @@ namespace StreamTweak
         private const string EventName = "StreamTweak_Activate_v6";
 
         // ── NIC / streaming state ────────────────────────────────────────────
-        private string _adapterName = "Ethernet";
+        internal string ActiveAdapterName
+        {
+            get
+            {
+                string? managed = _linkSpeed?.AdapterName;
+                return !string.IsNullOrEmpty(managed) ? managed : ConfigService.Get("NetworkAdapterName", "Ethernet");
+            }
+        }
         private bool _isAutoSessionActive = false;     // session is being tracked
         private bool _sessionStartInProgress = false;
         private bool _bridgeRetrospectiveArmed = true; // one-shot for mid-session restart
@@ -221,7 +228,7 @@ namespace StreamTweak
                 _dispatcher.TryEnqueue(() => MainWindow?.ShowBridgeApproval(client));
 
             _bridge.Start();
-            _bridge.StatusProvider     = () => { var (mbps, ok) = GetCurrentSpeed(); return ok ? mbps.ToString() : "UNKNOWN"; };
+            _bridge.StatusProvider     = () => { var (_, mbps, ok) = GetCurrentSpeed(); return ok ? mbps.ToString() : "UNKNOWN"; };
             _bridge.StatsProvider      = () =>
             {
                 string json = _metricsCollector.GetLatestSample().ToJson();
@@ -423,7 +430,6 @@ namespace StreamTweak
 
         private void LoadConfig()
         {
-            _adapterName            = ConfigService.Get("NetworkAdapterName", "Ethernet");
             _isAudioMonitorEnabled  = ConfigService.GetBool("AudioMonitorEnabled", false);
             _audioOutputDevice      = ConfigService.Get("AudioOutputDevice", "Steam Streaming Speakers");
             string fmt              = ConfigService.Get("AudioSpatialFormat", "DolbyAtmos");
@@ -475,13 +481,14 @@ namespace StreamTweak
 
         // ── NIC helpers ──────────────────────────────────────────────────────
 
-        private (long mbps, bool connected) GetCurrentSpeed()
+        private (string adapter, long mbps, bool connected) GetCurrentSpeed()
         {
-            var ni = NetworkInterface.GetAllNetworkInterfaces()
-                .FirstOrDefault(n => n.Name.Equals(_adapterName, StringComparison.OrdinalIgnoreCase));
+            string preferred = ActiveAdapterName;
+            var ni = NetworkManager.FindWiredAdapter(preferred);
+            string resolved = ni?.Name ?? preferred;
             return ni?.OperationalStatus == OperationalStatus.Up
-                ? (ni.Speed / 1_000_000, true)
-                : (0, false);
+                ? (resolved, ni.Speed / 1_000_000, true)
+                : (resolved, 0, false);
         }
 
         // ── TCP Bridge handlers ───────────────────────────────────────────────
@@ -523,14 +530,13 @@ namespace StreamTweak
             });
         }
 
-        // Best-effort: close out any active session so it is not left dangling.
+        // Best-effort: tear down any active session so it is not left dangling and
+        // LinkSpeedManager.SessionActive is cleared before RestoreBeforeSuspendAsync.
         private void EndSessionForPowerAction(string reason)
         {
-            if (!_isAutoSessionActive) return;
-            FinalizeSessionTelemetry();
-            StopCheckpointTimer();
-            var games = _sessionProcessMonitor?.GetDetectedGames();
-            SessionLogger.EndSession(reason, games);
+            if (_isDebugModeActive || !_isAutoSessionActive) return;
+            _dolbyMonitor.OnStreamingStopped();
+            TearDownAutoSession(reason, relaunchApps: false);
         }
 
         // POWER <mode> [UPDATE] from an approved client (8.6.0). The bridge has already checked

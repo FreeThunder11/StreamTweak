@@ -109,7 +109,7 @@ namespace StreamTweak
                 inRas.Seek(0);
 
                 var decoder = await BitmapDecoder.CreateAsync(inRas);
-                var softBitmap = await decoder.GetSoftwareBitmapAsync();
+                using var softBitmap = await decoder.GetSoftwareBitmapAsync();
 
                 using (var pngStream = File.Create(tmp))
                 using (var outRas = pngStream.AsRandomAccessStream())

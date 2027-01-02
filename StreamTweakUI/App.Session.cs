@@ -610,62 +610,72 @@ namespace StreamTweak
                 if (_isDebugModeActive) return;
                 if (!_isAutoSessionActive) return;
 
-                // The link goes back on its own: LinkSpeedManager arms a grace period so a
-                // client reconnecting within a minute doesn't pay for a second renegotiation.
-                _linkSpeed?.OnSessionEnded();
-
-                // A session can end without its stop line ever being written (the socket watchdog,
-                // §65): without this the Sentinel would sleep on with nothing to wake it.
-                _nvidiaSentinel?.SetStreamActive(false);
-
-                // Forget the launch we were watching: a stale phase would tell the next client's
-                // curtain that a game is already on screen before anything has been launched.
-                // Passing when the disconnect was seen keeps a launch that started during the
-                // grace period — that one belongs to the session about to begin, not this one.
-                _launchWatcher.OnSessionEnded(_lastStopDetectedUtc);
-
-                if (_isAutoSessionActive)
-                {
-                    // Stop process monitor and collect detected games before ending session
-                    List<string>? detectedGames = null;
-                    if (_sessionProcessMonitor != null)
-                    {
-                        detectedGames = _sessionProcessMonitor.GetDetectedGames();
-                        _sessionProcessMonitor.Dispose();
-                        _sessionProcessMonitor = null;
-                    }
-
-                    FinalizeSessionTelemetry();
-                    StopCheckpointTimer();
-                    // Pass detectedGames even when empty: null = monitor never ran (pre-feature / manual mode)
-                    //                                   []   = monitor ran but no games found (desktop session etc.)
-                    //                                   [...] = games were detected
-                    SessionLogger.EndSession(endReason, detectedGames);
-                    _isAutoSessionActive = false;
-                    _lastLaunchedGameName = null;
-                    _lastSessionDataUtc   = DateTime.MinValue;   // disarm the client-heartbeat watchdog
-                    StopHeartbeatWatchdog();                     // …and release its timer
-                    StopSocketWatchdog();                        // same for the stream-socket one
-                    AppStateService.Instance.IsSessionActive = false;
-                    UpdateTrayStreamingState(false);
-                }
-
-                // Relaunch managed apps after any session end, regardless of whether
-                // NIC throttling was active. Apps may have been killed by either
-                // HandleAutoStreamStart (log-detected session) or StartManualStreamingMode.
-                if (_appsToRelaunch.Count > 0)
-                {
-                    // 10.1.0: with "Wait while the lights are in use", Hue Sync goes through the
-                    // gate instead — reopened now it would take the lights from a device still
-                    // syncing, and that device's Hue Sync does not get them back.
-                    var gate = HueSyncGate.Instance;
-                    if (gate.Hold && gate.Paired && _appsToRelaunch.RemoveAll(HueSyncGate.IsHueSyncPath) > 0)
-                        _ = gate.TryStartAsync("Session ended", sessionEnded: true);
-                    ManagedAppController.StartApps(_appsToRelaunch);
-                    _appsToRelaunch.Clear();
-                }
+                TearDownAutoSession(endReason, relaunchApps: true);
             }
             catch (Exception ex) { DebugLogger.Log($"[Streaming] HandleAutoStreamStop failed: {ex}"); }
+        }
+
+        private void TearDownAutoSession(string endReason, bool relaunchApps)
+        {
+            StopInactivityTimer();
+
+            // Clear link session state before returning (and before RestoreBeforeSuspendAsync on sleep).
+            _linkSpeed?.OnSessionEnded();
+
+            // A session can end without its stop line ever being written (the socket watchdog,
+            // §65): without this the Sentinel would sleep on with nothing to wake it.
+            _nvidiaSentinel?.SetStreamActive(false);
+
+            // Forget the launch we were watching: a stale phase would tell the next client's
+            // curtain that a game is already on screen before anything has been launched.
+            // Passing when the disconnect was seen keeps a launch that started during the
+            // grace period — that one belongs to the session about to begin, not this one.
+            _launchWatcher.OnSessionEnded(_lastStopDetectedUtc);
+
+            // Stop process monitor and collect detected games before ending session
+            List<string>? detectedGames = null;
+            SessionLogger.ActiveGameSpansProvider = null;
+            if (_sessionProcessMonitor != null)
+            {
+                detectedGames = _sessionProcessMonitor.GetDetectedGames();
+                _sessionProcessMonitor.Dispose();
+                _sessionProcessMonitor = null;
+            }
+
+            FinalizeSessionTelemetry();
+            StopCheckpointTimer();
+            // Pass detectedGames even when empty: null = monitor never ran (pre-feature / manual mode)
+            //                                   []   = monitor ran but no games found (desktop session etc.)
+            //                                   [...] = games were detected
+            SessionLogger.EndSession(endReason, detectedGames);
+            _isAutoSessionActive  = false;
+            _lastLaunchedGameName = null;
+            _lastSessionDataUtc   = DateTime.MinValue;   // disarm the client-heartbeat watchdog
+            StopHeartbeatWatchdog();                     // …and release its timer
+            StopSocketWatchdog();                        // same for the stream-socket one
+            AppStateService.Instance.IsSessionActive = false;
+            UpdateTrayStreamingState(false);
+
+            if (!relaunchApps)
+            {
+                _appsToRelaunch.Clear();
+                return;
+            }
+
+            // Relaunch managed apps after any session end, regardless of whether
+            // NIC throttling was active. Apps may have been killed by either
+            // HandleAutoStreamStart (log-detected session) or StartManualStreamingMode.
+            if (_appsToRelaunch.Count > 0)
+            {
+                // 10.1.0: with "Wait while the lights are in use", Hue Sync goes through the
+                // gate instead — reopened now it would take the lights from a device still
+                // syncing, and that device's Hue Sync does not get them back.
+                var gate = HueSyncGate.Instance;
+                if (gate.Hold && gate.Paired && _appsToRelaunch.RemoveAll(HueSyncGate.IsHueSyncPath) > 0)
+                    _ = gate.TryStartAsync("Session ended", sessionEnded: true);
+                ManagedAppController.StartApps(_appsToRelaunch);
+                _appsToRelaunch.Clear();
+            }
         }
 
         // ── Debug mode ───────────────────────────────────────────────────────
@@ -742,8 +752,7 @@ namespace StreamTweak
                     .Select(g => g.Name)
                     .ToList();
 
-                var gameMap    = GameLibraryState.Current.Games
-                    .ToDictionary(g => g.Name, g => g, StringComparer.OrdinalIgnoreCase);
+                var gameMap    = GameLibraryState.IndexByName(GameLibraryState.Current.Games);
                 var coverPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var name in fakeGames)
                 {

@@ -181,8 +181,7 @@ namespace StreamTweak
                 if (GamesDetected == null || GamesDetected.Count == 0)
                     return Array.Empty<GameCoverItem>();
 
-                var gameMap = GameLibraryState.Current.Games
-                    .ToDictionary(g => g.Name, g => g, StringComparer.OrdinalIgnoreCase);
+                var gameMap = GameLibraryState.IndexByName(GameLibraryState.Current.Games);
 
                 return GamesDetected.Select(name =>
                 {
@@ -190,7 +189,7 @@ namespace StreamTweak
                         && File.Exists(snap))
                         return new GameCoverItem(name, snap);
 
-                    if (gameMap.TryGetValue(name, out var entry) && File.Exists(entry.CoverImagePath))
+                    if (gameMap.TryGetValue(name, out var entry) && !string.IsNullOrEmpty(entry.CoverImagePath) && File.Exists(entry.CoverImagePath))
                         return new GameCoverItem(name, entry.CoverImagePath);
 
                     // Neither: the same game's cover from another session, if one survives,
@@ -637,8 +636,7 @@ namespace StreamTweak
                         // Snapshot cover paths from the current library state.
                         // Files are never deleted from the covers cache, so paths
                         // resolved now are still valid even after a game is removed.
-                        var gameMap = GameLibraryState.Current.Games
-                            .ToDictionary(g => g.Name, g => g, StringComparer.OrdinalIgnoreCase);
+                        var gameMap = GameLibraryState.IndexByName(GameLibraryState.Current.Games);
                         var coverPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                         foreach (var name in games)
                         {
@@ -839,8 +837,7 @@ namespace StreamTweak
                             // a game is later uninstalled or removed from the library.
                             if (gamesDetected.Count > 0)
                             {
-                                var gameMap = GameLibraryState.Current.Games
-                                    .ToDictionary(g => g.Name, g => g, StringComparer.OrdinalIgnoreCase);
+                                var gameMap = GameLibraryState.IndexByName(GameLibraryState.Current.Games);
                                 var coverPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                                 foreach (var name in gamesDetected)
                                 {

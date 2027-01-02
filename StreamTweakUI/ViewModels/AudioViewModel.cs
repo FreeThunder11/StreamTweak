@@ -190,7 +190,7 @@ namespace StreamTweak.ViewModels
             OnPropertyChanged(nameof(SpatialAudioEnabled));
         });
 
-        private void StartPolling()
+        internal void StartPolling()
         {
             if (_pollingTimer == null)
             {
@@ -203,7 +203,7 @@ namespace StreamTweak.ViewModels
             _pollingTimer.Start();
         }
 
-        private void StopPolling()
+        internal void StopPolling()
         {
             _pollingTimer?.Stop();
         }

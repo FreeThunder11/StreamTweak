@@ -246,6 +246,29 @@ namespace StreamTweak
             }
         }
 
+        /// <summary>
+        /// Indexes games by name (case-insensitive) without throwing on duplicate titles across stores.
+        /// Prefers entries with an existing cover file, then any cover path, then enabled entries.
+        /// </summary>
+        public static Dictionary<string, GameLibraryEntry> IndexByName(IEnumerable<GameLibraryEntry> games)
+        {
+            var map = new Dictionary<string, GameLibraryEntry>(StringComparer.OrdinalIgnoreCase);
+            var scores = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var g in games)
+            {
+                if (string.IsNullOrWhiteSpace(g.Name)) continue;
+                int score = (!string.IsNullOrEmpty(g.CoverImagePath) && File.Exists(g.CoverImagePath) ? 4 : 0)
+                          + (!string.IsNullOrEmpty(g.CoverImagePath) ? 2 : 0)
+                          + (g.Enabled ? 1 : 0);
+                if (!scores.TryGetValue(g.Name, out int existingScore) || score > existingScore)
+                {
+                    map[g.Name] = g;
+                    scores[g.Name] = score;
+                }
+            }
+            return map;
+        }
+
         // ── APPSTORES payload ─────────────────────────────────────────────────
 
         /// <summary>
@@ -253,10 +276,14 @@ namespace StreamTweak
         /// </summary>
         public string ToAppStoresJson()
         {
-            var enabled = Games.Where(g => g.Enabled).ToList();
-            if (enabled.Count == 0) return "{}";
-            var dict = enabled.ToDictionary(g => g.Name, g => g.Store);
-            return JsonSerializer.Serialize(dict);
+            var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var g in Games)
+            {
+                if (!g.Enabled || string.IsNullOrWhiteSpace(g.Name) || string.IsNullOrWhiteSpace(g.Store))
+                    continue;
+                dict.TryAdd(g.Name, g.Store);
+            }
+            return dict.Count == 0 ? "{}" : JsonSerializer.Serialize(dict);
         }
     }
 }

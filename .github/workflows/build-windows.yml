@@ -23,6 +23,8 @@ name: Build Windows
 #    the installer.
 
 on:
+  pull_request:
+    branches: [ master ]
   workflow_dispatch:
     inputs:
       signing_policy:
@@ -60,7 +62,7 @@ jobs:
     # Room for a release-signing request to wait for its manual approval.
     timeout-minutes: 240
     env:
-      SIGNPATH_ENABLED: ${{ secrets.SIGNPATH_API_TOKEN != '' && inputs.signing_policy != 'none' }}
+      SIGNPATH_ENABLED: ${{ github.event_name == 'workflow_dispatch' && secrets.SIGNPATH_API_TOKEN != '' && inputs.signing_policy != 'none' }}
       SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
       SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG || 'StreamTweak' }}
       SIGNPATH_POLICY: ${{ inputs.signing_policy || 'test-signing' }}
@@ -114,6 +116,12 @@ jobs:
           foreach ($exe in "$env:UI_BIN\StreamTweakUI.exe", "$env:SERVICE_BIN\StreamTweakService.exe") {
             if (-not (Test-Path $exe)) { throw "$exe is missing: Installer.iss would ship without it" }
           }
+
+      - name: Run unit tests (StreamTweak.Tests)
+        shell: pwsh
+        run: |
+          dotnet test StreamTweak.Tests/StreamTweak.Tests.csproj -c Release -p:Platform=x64 --no-build --verbosity normal
+          if ($LASTEXITCODE -ne 0) { throw "dotnet test failed ($LASTEXITCODE)" }
 
       - name: Build installer (Installer.iss)
         if: env.SIGNPATH_ENABLED != 'true'
@@ -310,6 +318,7 @@ jobs:
           ) -join "`n" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Upload installed files
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7
         with:
           name: StreamTweak-${{ steps.version.outputs.version }}-files-${{ steps.version.outputs.state }}
@@ -317,6 +326,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload installer
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7
         with:
           # archive: false uploads the .exe as it is, not inside a zip: the artifact downloads as
@@ -328,6 +338,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload debugging symbols
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7
         with:
           name: StreamTweak-${{ steps.version.outputs.version }}-symbols

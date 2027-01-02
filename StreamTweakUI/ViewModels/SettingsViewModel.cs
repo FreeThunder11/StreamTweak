@@ -7,15 +7,39 @@ namespace StreamTweak.ViewModels
 {
     public sealed class SettingsViewModel : ViewModelBase
     {
+        private Microsoft.UI.Dispatching.DispatcherQueue? _dq;
+        private EventHandler? _updateHandler;
+
         public SettingsViewModel()
         {
             // Re-fire INotifyPropertyChanged on the InfoBar-bound properties whenever
             // AppStateService publishes a new GitHub-release poll result.
-            AppStateService.Instance.UpdateAvailabilityChanged += (_, _) =>
+            _dq = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+            Subscribe();
+        }
+
+        private void Subscribe()
+        {
+            if (_updateHandler != null) return;
+            _dq ??= Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+            _updateHandler = (_, _) =>
             {
-                OnPropertyChanged(nameof(IsUpdateAvailable));
-                OnPropertyChanged(nameof(UpdateMessage));
+                void Raise()
+                {
+                    OnPropertyChanged(nameof(IsUpdateAvailable));
+                    OnPropertyChanged(nameof(UpdateMessage));
+                }
+                if (_dq != null && !_dq.HasThreadAccess) _dq.TryEnqueue(Raise);
+                else Raise();
             };
+            AppStateService.Instance.UpdateAvailabilityChanged += _updateHandler;
+        }
+
+        public void Unsubscribe()
+        {
+            if (_updateHandler == null) return;
+            AppStateService.Instance.UpdateAvailabilityChanged -= _updateHandler;
+            _updateHandler = null;
         }
 
         // ── About ─────────────────────────────────────────────────────────────
@@ -27,9 +51,7 @@ namespace StreamTweak.ViewModels
 
         // ── Update notice (mirrors AppStateService) ───────────────────────────
         // Rebroadcasts the centralized GitHub-release poll into properties the
-        // SettingsView InfoBar can bind to. Constructor subscribes to the
-        // singleton event; no unsubscribe needed because SettingsViewModel and
-        // AppStateService both live for the entire app lifetime.
+        // SettingsView InfoBar can bind to. Unsubscribed by the owning page on exit.
 
         public bool   IsUpdateAvailable => AppStateService.Instance.UpdateAvailable;
         public string UpdateMessage     =>
@@ -402,8 +424,16 @@ namespace StreamTweak.ViewModels
 
         // ── Public API ────────────────────────────────────────────────────────
 
+        /// <summary>Loads paired bridge clients without hitting GitHub (used by Setup › Clients).</summary>
+        public void LoadClients()
+        {
+            Subscribe();
+            RefreshBridgeClients();
+        }
+
         public void Load()
         {
+            Subscribe();
             RefreshDataSummaries();
 
             // Restore debug-mode toggle state (survives tab navigation)

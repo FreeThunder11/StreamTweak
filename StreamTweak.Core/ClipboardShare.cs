@@ -106,9 +106,17 @@ namespace StreamTweak
         public async Task<string> HandleSetAsync(string clientId, string? sealedB64)
         {
             if (!Enabled) return "ERR_NOT_ALLOWED";
-            byte[]? key = KeyFor(clientId);
+            byte[]? key = CloneKeyFor(clientId);
             if (key == null) return "ERR_NO_KEY";
-            if (!TryOpen(key, sealedB64, Aad("C2H", clientId), out bool sensitive, out string text))
+            bool opened;
+            bool sensitive;
+            string text;
+            try
+            {
+                opened = TryOpen(key, sealedB64, Aad("C2H", clientId), out sensitive, out text);
+            }
+            finally { CryptographicOperations.ZeroMemory(key); }
+            if (!opened)
             {
                 DebugLogger.Log($"ClipboardShare: CLIPSET from {clientId} did not authenticate");
                 return "ERR";
@@ -141,28 +149,32 @@ namespace StreamTweak
         public async Task<string> HandleGetAsync(string clientId)
         {
             if (!Enabled) return "ERR_NOT_ALLOWED";
-            byte[]? key = KeyFor(clientId);
+            byte[]? key = CloneKeyFor(clientId);
             if (key == null) return "ERR_NO_KEY";
-            if (LockState.IsLocked()) return "ERR_LOCKED";
-
-            Snapshot snap = await _clip.RunAsync(ReadText);
-            switch (snap.Kind)
+            try
             {
-                case SnapshotKind.Busy:     return "ERR_BUSY";
-                case SnapshotKind.Empty:    return "EMPTY";
-                case SnapshotKind.Own:      return "OWN";
-                case SnapshotKind.NoText:   return "NOTEXT";
-                case SnapshotKind.TooLarge: return "ERR_TOO_LARGE";
+                if (LockState.IsLocked()) return "ERR_LOCKED";
+
+                Snapshot snap = await _clip.RunAsync(ReadText);
+                switch (snap.Kind)
+                {
+                    case SnapshotKind.Busy:     return "ERR_BUSY";
+                    case SnapshotKind.Empty:    return "EMPTY";
+                    case SnapshotKind.Own:      return "OWN";
+                    case SnapshotKind.NoText:   return "NOTEXT";
+                    case SnapshotKind.TooLarge: return "ERR_TOO_LARGE";
+                }
+
+                int bytes = Encoding.UTF8.GetByteCount(snap.Text);
+                if (bytes > MaxTextBytes) return "ERR_TOO_LARGE";
+
+                string sealedB64 = Seal(key, snap.Text, snap.Sensitive, Aad("H2C", clientId));
+                DebugLogger.Log($"ClipboardShare: {bytes} bytes to {clientId}{(snap.Sensitive ? " (sensitive)" : "")}");
+                // The sequence number travels with the text so the client can skip a clipboard it
+                // already has — it asks again on every focus loss, not only when STATS says so.
+                return $"CLIP {snap.Seq} {sealedB64}";
             }
-
-            int bytes = Encoding.UTF8.GetByteCount(snap.Text);
-            if (bytes > MaxTextBytes) return "ERR_TOO_LARGE";
-
-            string sealedB64 = Seal(key, snap.Text, snap.Sensitive, Aad("H2C", clientId));
-            DebugLogger.Log($"ClipboardShare: {bytes} bytes to {clientId}{(snap.Sensitive ? " (sensitive)" : "")}");
-            // The sequence number travels with the text so the client can skip a clipboard it
-            // already has — it asks again on every focus loss, not only when STATS says so.
-            return $"CLIP {snap.Seq} {sealedB64}";
+            finally { CryptographicOperations.ZeroMemory(key); }
         }
 
         /// <summary>CLIPEND: the stream is over. Drops the key and any password held for the client.</summary>
@@ -185,13 +197,15 @@ namespace StreamTweak
 
         // ── Keys ───────────────────────────────────────────────────────────────
 
-        private byte[]? KeyFor(string clientId)
+        // Returns an isolated copy so concurrent CLIPKEY/CLIPEND/Sweep/Dispose zeroing
+        // cannot turn an in-flight Seal/Open key into all zeroes.
+        internal byte[]? CloneKeyFor(string clientId)
         {
             lock (_lock)
             {
                 if (!_keys.TryGetValue(clientId, out var k)) return null;
                 k.LastSeenMs = NowMs;
-                return k.Key;
+                return (byte[])k.Key.Clone();
             }
         }
 
@@ -473,9 +487,10 @@ namespace StreamTweak
         private sealed class ClipboardThread : IDisposable
         {
             private readonly ConcurrentQueue<Action> _work = new();
+            private readonly object _gate = new();
             private readonly AutoResetEvent _wake = new(false);
             private readonly Thread _thread;
-            private volatile bool _stop;
+            private bool _stop;
             private IntPtr _hwnd;
 
             public ClipboardThread()
@@ -488,12 +503,25 @@ namespace StreamTweak
             public Task<T> RunAsync<T>(Func<IntPtr, T> work)
             {
                 var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-                _work.Enqueue(() =>
+                lock (_gate)
                 {
-                    try { tcs.SetResult(work(_hwnd)); }
-                    catch (Exception ex) { tcs.SetException(ex); }
-                });
-                _wake.Set();
+                    if (_stop)
+                    {
+                        tcs.SetCanceled();
+                        return tcs.Task;
+                    }
+                    _work.Enqueue(() =>
+                    {
+                        try
+                        {
+                            if (Volatile.Read(ref _stop)) { tcs.TrySetCanceled(); return; }
+                            tcs.TrySetResult(work(_hwnd));
+                        }
+                        catch (Exception ex) { tcs.TrySetException(ex); }
+                    });
+                    try { _wake.Set(); }
+                    catch (ObjectDisposedException) { tcs.TrySetCanceled(); }
+                }
                 return tcs.Task;
             }
 
@@ -506,7 +534,7 @@ namespace StreamTweak
                     DebugLogger.Log($"ClipboardShare: owner window not created (error {Marshal.GetLastWin32Error()})");
 
                 IntPtr[] handles = { _wake.SafeWaitHandle.DangerousGetHandle() };
-                while (!_stop)
+                while (!Volatile.Read(ref _stop))
                 {
                     NativeMethods.MsgWaitForMultipleObjectsEx(1, handles, NativeMethods.INFINITE,
                                                               NativeMethods.QS_ALLINPUT, NativeMethods.MWMO_INPUTAVAILABLE);
@@ -518,15 +546,22 @@ namespace StreamTweak
                     while (_work.TryDequeue(out var item))
                         item();
                 }
+                // Cancel any work queued during shutdown so callers never hang forever.
+                while (_work.TryDequeue(out var remaining))
+                    remaining();
                 if (_hwnd != IntPtr.Zero) NativeMethods.DestroyWindow(_hwnd);
             }
 
             public void Dispose()
             {
-                _stop = true;
-                _wake.Set();
-                _thread.Join(1000);
-                _wake.Dispose();
+                lock (_gate)
+                {
+                    if (_stop) return;
+                    Volatile.Write(ref _stop, true);
+                    _wake.Set();
+                }
+                if (_thread.Join(1000))
+                    _wake.Dispose();
             }
         }
 

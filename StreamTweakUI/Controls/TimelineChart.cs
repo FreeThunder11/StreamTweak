@@ -863,7 +863,9 @@ namespace StreamTweak.Controls
             cv.Children.Clear();
             double h = 38;
             cv.Clip = new RectangleGeometry { Rect = new Rect(0, 0, _plotW, h) };
-            var covers = s.GameCoversForDisplay.ToDictionary(c => c.Name, c => c.CoverPath, StringComparer.OrdinalIgnoreCase);
+            var covers = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+            foreach (var c in s.GameCoversForDisplay)
+                covers.TryAdd(c.Name, c.CoverPath);
             var conv = new Converters.CoverPathToBitmapConverter { DecodeWidth = 34 };
 
             // Stream boundaries: dashed, with S1, S2… when there were several. The labels are

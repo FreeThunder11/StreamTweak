@@ -101,8 +101,7 @@ namespace StreamTweak
             Dictionary<string, GameLibraryEntry> live;
             try
             {
-                live = GameLibraryState.Current.Games
-                    .ToDictionary(g => g.Name, g => g, StringComparer.OrdinalIgnoreCase);
+                live = GameLibraryState.IndexByName(GameLibraryState.Current.Games);
             }
             catch
             {
@@ -140,8 +139,7 @@ namespace StreamTweak
             {
                 try
                 {
-                    live = GameLibraryState.Current.Games
-                        .ToDictionary(g => g.Name, g => g, StringComparer.OrdinalIgnoreCase);
+                    live = GameLibraryState.IndexByName(GameLibraryState.Current.Games);
                 }
                 catch { return null; }
             }
@@ -202,7 +200,8 @@ namespace StreamTweak
 
             using var outRas = new InMemoryRandomAccessStream();
             var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, outRas);
-            encoder.SetSoftwareBitmap(await decoder.GetSoftwareBitmapAsync());
+            using var softBitmap = await decoder.GetSoftwareBitmapAsync();
+            encoder.SetSoftwareBitmap(softBitmap);
             // Fant is the slowest of the WIC scalers and the only one that holds up shrinking
             // a 600x900 cover by six — and this runs once per cover, not per frame.
             encoder.BitmapTransform.ScaledWidth       = ThumbWidth;

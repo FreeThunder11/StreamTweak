@@ -83,8 +83,11 @@ namespace StreamTweak
                 var instances = session.QueryInstances(@"root\StandardCimv2", "WQL", query);
                 foreach (var instance in instances)
                 {
-                    string? name = instance.CimInstanceProperties["Name"].Value?.ToString();
-                    if (!string.IsNullOrEmpty(name)) physicalNames.Add(name);
+                    using (instance)
+                    {
+                        string? name = instance.CimInstanceProperties["Name"].Value?.ToString();
+                        if (!string.IsNullOrEmpty(name)) physicalNames.Add(name);
+                    }
                 }
             }
             catch { }
@@ -120,6 +123,22 @@ namespace StreamTweak
             => GetPhysicalAdapterNames()
                 .Where(n => GetSupportedSpeedOptions(n).Count > 0)
                 .ToList();
+
+        /// <summary>
+        /// Returns the named network adapter, or — only when that name no longer exists in the
+        /// system (not when it is merely down/renegotiating) — the first active physical Ethernet
+        /// interface without querying WMI.
+        /// </summary>
+        public static NetworkInterface? FindWiredAdapter(string preferredName)
+        {
+            var all = NetworkInterface.GetAllNetworkInterfaces();
+            var match = all.FirstOrDefault(n => n.Name.Equals(preferredName, StringComparison.OrdinalIgnoreCase));
+            if (match != null) return match;
+
+            return all.FirstOrDefault(n => n.OperationalStatus == OperationalStatus.Up
+                                        && n.NetworkInterfaceType == NetworkInterfaceType.Ethernet
+                                        && !IsExcluded(n));
+        }
 
         private static bool IsExcluded(NetworkInterface a)
         {
@@ -159,14 +178,17 @@ namespace StreamTweak
 
                 foreach (var instance in instances)
                 {
-                    string? display = instance.CimInstanceProperties["DisplayValue"].Value?.ToString();
-                    string? registry = instance.CimInstanceProperties["RegistryValue"].Value switch
+                    using (instance)
                     {
-                        string[] arr when arr.Length > 0 => arr[0],
-                        var v => v?.ToString()
-                    };
-                    if (string.IsNullOrEmpty(display) || string.IsNullOrEmpty(registry)) break;
-                    return ToOption(display, registry);
+                        string? display = instance.CimInstanceProperties["DisplayValue"].Value?.ToString();
+                        string? registry = instance.CimInstanceProperties["RegistryValue"].Value switch
+                        {
+                            string[] arr when arr.Length > 0 => arr[0],
+                            var v => v?.ToString()
+                        };
+                        if (string.IsNullOrEmpty(display) || string.IsNullOrEmpty(registry)) break;
+                        return ToOption(display, registry);
+                    }
                 }
             }
             catch { }
@@ -189,15 +211,18 @@ namespace StreamTweak
 
                 foreach (var instance in instances)
                 {
-                    var displays = instance.CimInstanceProperties["ValidDisplayValues"].Value as string[];
-                    var registries = instance.CimInstanceProperties["ValidRegistryValues"].Value as string[];
-
-                    if (displays != null && registries != null && displays.Length == registries.Length)
+                    using (instance)
                     {
-                        for (int i = 0; i < displays.Length; i++)
-                            options.Add(ToOption(displays[i], registries[i]));
+                        var displays = instance.CimInstanceProperties["ValidDisplayValues"].Value as string[];
+                        var registries = instance.CimInstanceProperties["ValidRegistryValues"].Value as string[];
+
+                        if (displays != null && registries != null && displays.Length == registries.Length)
+                        {
+                            for (int i = 0; i < displays.Length; i++)
+                                options.Add(ToOption(displays[i], registries[i]));
+                        }
+                        break;
                     }
-                    break;
                 }
             }
             catch { }

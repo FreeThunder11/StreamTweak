@@ -202,6 +202,12 @@ namespace StreamTweak
                 string? log = FindLogInInstallDir(installDir, appName);
                 if (log != null) return log;
             }
+
+            if (TryFindFromServices() is { } svc)
+            {
+                string? log = FindLogInInstallDir(svc.InstallDir, svc.AppName);
+                if (log != null) return log;
+            }
             return null;
         }
 
@@ -213,7 +219,7 @@ namespace StreamTweak
 
             if (!string.IsNullOrEmpty(dir)) return dir;
 
-            // Try Uninstall entries
+            // Try Uninstall entries (InstallLocation, then validated DisplayIcon)
             return FindInUninstallKeys(appName);
         }
 
@@ -272,6 +278,14 @@ namespace StreamTweak
                                 VerboseLog($"Uninstall registry: found {appName} → {installDir}");
                                 return installDir;
                             }
+
+                            string? displayIcon = subKey.GetValue("DisplayIcon") as string;
+                            string? iconDir = NormalizeCandidateInstallDir(ExtractDirectoryFromCommand(displayIcon));
+                            if (!string.IsNullOrEmpty(iconDir))
+                            {
+                                VerboseLog($"Uninstall DisplayIcon: found {appName} → {iconDir}");
+                                return iconDir;
+                            }
                         }
                         catch { }
                     }
@@ -279,6 +293,90 @@ namespace StreamTweak
                 catch { }
             }
             return null;
+        }
+
+        private static (string AppName, string InstallDir)? TryFindFromServices()
+        {
+            string[] services = { "VibepolloService", "VibeshineService", "ApolloService", "SunshineService" };
+            foreach (string serviceName in services)
+            {
+                try
+                {
+                    using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}");
+                    string? imagePath = key?.GetValue("ImagePath") as string;
+                    string? dir = NormalizeCandidateInstallDir(ExtractDirectoryFromCommand(imagePath));
+                    if (string.IsNullOrEmpty(dir) || !File.Exists(Path.Combine(dir, "sunshine.exe")))
+                        continue;
+
+                    string? displayName = key?.GetValue("DisplayName") as string;
+                    return (InferAppNameFromService(serviceName, displayName, dir), dir);
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        internal static string InferAppNameFromService(string serviceName, string? displayName, string installDir)
+        {
+            string folderName = Path.GetFileName(installDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            foreach (string known in KnownAppNames)
+            {
+                if (folderName.Equals(known, StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrWhiteSpace(displayName) && displayName.Contains(known, StringComparison.OrdinalIgnoreCase)))
+                    return known;
+            }
+
+            return serviceName.StartsWith("Apollo", StringComparison.OrdinalIgnoreCase)
+                || serviceName.StartsWith("Vibepollo", StringComparison.OrdinalIgnoreCase)
+                ? "Apollo"
+                : "Sunshine";
+        }
+
+        internal static string? NormalizeCandidateInstallDir(
+            string? rawDir,
+            Func<string, bool>? fileExists = null,
+            Func<string, bool>? dirExists = null)
+        {
+            if (string.IsNullOrWhiteSpace(rawDir)) return null;
+            fileExists ??= File.Exists;
+            dirExists ??= Directory.Exists;
+
+            string trimmed = rawDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (fileExists(Path.Combine(trimmed, "sunshine.exe")) || dirExists(Path.Combine(trimmed, "config")))
+                return trimmed;
+
+            string leaf = Path.GetFileName(trimmed);
+            if (leaf.Equals("assets", StringComparison.OrdinalIgnoreCase)
+                || leaf.Equals("resources", StringComparison.OrdinalIgnoreCase)
+                || leaf.Equals("tools", StringComparison.OrdinalIgnoreCase))
+            {
+                string? parent = Path.GetDirectoryName(trimmed);
+                if (!string.IsNullOrEmpty(parent) &&
+                    (fileExists(Path.Combine(parent, "sunshine.exe")) || dirExists(Path.Combine(parent, "config"))))
+                    return parent;
+            }
+            return null;
+        }
+
+        internal static string? ExtractDirectoryFromCommand(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            string s = raw.Trim();
+            if (s.StartsWith('"'))
+            {
+                int close = s.IndexOf('"', 1);
+                if (close > 1) s = s.Substring(1, close - 1);
+            }
+            else
+            {
+                int exe = s.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+                if (exe > 0) s = s.Substring(0, exe + 4);
+            }
+            int comma = s.LastIndexOf(',');
+            if (comma > 0 && comma > s.LastIndexOf('\\'))
+                s = s.Substring(0, comma);
+            try { return Path.GetDirectoryName(s.Trim()); }
+            catch { return null; }
         }
 
         #endregion
@@ -648,6 +746,12 @@ namespace StreamTweak
                 }
             }
 
+            if (TryFindFromServices() is { } svc)
+            {
+                var info = BuildStreamingAppInfo(svc.AppName, svc.InstallDir);
+                if (info != null) return info;
+            }
+
             var searchRoots = new List<string>();
             string pf    = Environment.GetEnvironmentVariable("ProgramFiles")       ?? @"C:\Program Files";
             string pfx86 = Environment.GetEnvironmentVariable("ProgramFiles(x86)") ?? @"C:\Program Files (x86)";
@@ -668,6 +772,32 @@ namespace StreamTweak
             return null;
         }
 
+        internal static string? PickServerExecutable(string appName, IEnumerable<string> exePaths)
+        {
+            var candidates = exePaths
+                .Where(f => !string.IsNullOrWhiteSpace(f))
+                .Where(f =>
+                {
+                    string stem = Path.GetFileNameWithoutExtension(f);
+                    return !stem.StartsWith("unins", StringComparison.OrdinalIgnoreCase)
+                        && !stem.StartsWith("uninstall", StringComparison.OrdinalIgnoreCase)
+                        && !stem.StartsWith("vc_redist", StringComparison.OrdinalIgnoreCase)
+                        && !stem.StartsWith("dxsetup", StringComparison.OrdinalIgnoreCase)
+                        && !stem.Equals("sunshinesvc", StringComparison.OrdinalIgnoreCase);
+                })
+                .ToList();
+
+            return candidates.FirstOrDefault(f =>
+                       Path.GetFileName(f).Equals("sunshine.exe", StringComparison.OrdinalIgnoreCase))
+                ?? candidates.FirstOrDefault(f =>
+                       Path.GetFileNameWithoutExtension(f).Equals(appName, StringComparison.OrdinalIgnoreCase))
+                ?? candidates.FirstOrDefault(f =>
+                       Path.GetFileNameWithoutExtension(f).Contains(appName, StringComparison.OrdinalIgnoreCase))
+                ?? candidates.FirstOrDefault(f =>
+                       Path.GetFileNameWithoutExtension(f).Contains("sunshine", StringComparison.OrdinalIgnoreCase))
+                ?? candidates.FirstOrDefault();
+        }
+
         private static StreamingAppInfo? BuildStreamingAppInfo(string appName, string installDir)
         {
             var info = new StreamingAppInfo { AppName = appName };
@@ -675,9 +805,7 @@ namespace StreamTweak
             try
             {
                 var exes = Directory.GetFiles(installDir, "*.exe", SearchOption.TopDirectoryOnly);
-                info.ExePath = exes.FirstOrDefault(f =>
-                    Path.GetFileNameWithoutExtension(f).Contains(appName, StringComparison.OrdinalIgnoreCase))
-                    ?? exes.FirstOrDefault();
+                info.ExePath = PickServerExecutable(appName, exes);
             }
             catch { }
 

@@ -654,18 +654,54 @@ namespace StreamTweak.ViewModels
             {
                 var type = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
                 if (type == null) return _last = null;
-                dynamic policy = Activator.CreateInstance(type)!;
-                foreach (dynamic rule in policy.Rules)
+                object? policyObj = Activator.CreateInstance(type);
+                if (policyObj == null) return _last = null;
+                object? rulesObj = null;
+                System.Collections.IEnumerator? enumerator = null;
+                try
                 {
-                    // NET_FW_RULE_DIR_IN = 1, NET_FW_ACTION_ALLOW = 1
-                    if (!(bool)rule.Enabled || (int)rule.Direction != 1 || (int)rule.Action != 1) continue;
-                    string ports = (string?)rule.LocalPorts ?? "";
-                    string exe   = (string?)rule.ApplicationName ?? "";
-                    if (ports.Split(',').Any(x => x.Trim() == "47998")
-                        || exe.EndsWith("StreamTweakUI.exe", StringComparison.OrdinalIgnoreCase))
-                        return _last = true;
+                    dynamic policy = policyObj;
+                    rulesObj = policy.Rules;
+                    if (rulesObj is System.Collections.IEnumerable rules)
+                    {
+                        string currentExe = Environment.ProcessPath ?? "";
+                        enumerator = rules.GetEnumerator();
+                        while (enumerator.MoveNext())
+                        {
+                            object? ruleObj = enumerator.Current;
+                            if (ruleObj == null) continue;
+                            try
+                            {
+                                dynamic rule = ruleObj;
+                                if (BridgeFirewallRuleMatcher.IsInboundTcpBridgeAllowed(
+                                        (bool)rule.Enabled,
+                                        (int)rule.Direction,
+                                        (int)rule.Action,
+                                        (int)rule.Protocol,
+                                        (string?)rule.LocalPorts,
+                                        (string?)rule.ApplicationName,
+                                        currentExe,
+                                        serviceName: (string?)rule.ServiceName))
+                                    return _last = true;
+                            }
+                            finally
+                            {
+                                if (System.Runtime.InteropServices.Marshal.IsComObject(ruleObj))
+                                    System.Runtime.InteropServices.Marshal.FinalReleaseComObject(ruleObj);
+                            }
+                        }
+                    }
+                    return _last = false;
                 }
-                return _last = false;
+                finally
+                {
+                    if (enumerator != null && System.Runtime.InteropServices.Marshal.IsComObject(enumerator))
+                        System.Runtime.InteropServices.Marshal.FinalReleaseComObject(enumerator);
+                    if (rulesObj != null && System.Runtime.InteropServices.Marshal.IsComObject(rulesObj))
+                        System.Runtime.InteropServices.Marshal.FinalReleaseComObject(rulesObj);
+                    if (System.Runtime.InteropServices.Marshal.IsComObject(policyObj))
+                        System.Runtime.InteropServices.Marshal.FinalReleaseComObject(policyObj);
+                }
             }
             catch { return _last = null; }
         }

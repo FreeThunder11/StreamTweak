@@ -36,12 +36,20 @@ namespace StreamTweak
         /// <para>Never throws: an unreadable process list answers "not locked", which degrades
         /// to "no PIN pad" rather than to a keypad typing into nothing.</para>
         /// </summary>
+        private static readonly int OwnSessionId = ReadOwnSessionId();
+
+        private static int ReadOwnSessionId()
+        {
+            using var self = Process.GetCurrentProcess();
+            return self.SessionId;
+        }
+
         public static bool IsLocked()
         {
             Process[]? found = null;
             try
             {
-                int ownSession = Process.GetCurrentProcess().SessionId;
+                int ownSession = OwnSessionId;
                 found = Process.GetProcessesByName("LogonUI");
 
                 foreach (var p in found)

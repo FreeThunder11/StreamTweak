@@ -19,8 +19,8 @@ namespace StreamTweak.Converters
                 return null;
             try
             {
-                var bmp = new BitmapImage(new Uri(path));
-                bmp.DecodePixelWidth = DecodeWidth;
+                var bmp = new BitmapImage { DecodePixelWidth = DecodeWidth };
+                bmp.UriSource = new Uri(path);
                 return bmp;
             }
             catch

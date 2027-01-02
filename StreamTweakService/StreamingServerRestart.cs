@@ -85,10 +85,16 @@ public static class StreamingServerRestart
         try
         {
             using var session = CimSession.Create(null);
-            var svc = session.QueryInstances(@"root\cimv2", "WQL",
-                $"SELECT PathName, StartName FROM Win32_Service WHERE Name = '{name}'").FirstOrDefault();
-            pathName  = svc?.CimInstanceProperties["PathName"]?.Value as string;
-            startName = svc?.CimInstanceProperties["StartName"]?.Value as string;
+            foreach (var svc in session.QueryInstances(@"root\cimv2", "WQL",
+                $"SELECT PathName, StartName FROM Win32_Service WHERE Name = '{name}'"))
+            {
+                using (svc)
+                {
+                    pathName  = svc.CimInstanceProperties["PathName"]?.Value as string;
+                    startName = svc.CimInstanceProperties["StartName"]?.Value as string;
+                    break;
+                }
+            }
         }
         catch (Exception ex)
         {
