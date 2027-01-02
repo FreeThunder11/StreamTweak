@@ -571,8 +571,10 @@ namespace StreamTweak.Nvidia
         {
             EnsureAvailable();
 
-            var saved = ReadSnapshot(snapshotFilePath).ToDictionary(e => e.SettingId, e => e);
-            var current = ReadCurrentGlobalDiff().ToDictionary(e => e.SettingId, e => e);
+            var saved = new Dictionary<uint, NvidiaSnapshotEntry>();
+            foreach (var e in ReadSnapshot(snapshotFilePath)) saved[e.SettingId] = e;
+            var current = new Dictionary<uint, NvidiaSnapshotEntry>();
+            foreach (var e in ReadCurrentGlobalDiff()) current[e.SettingId] = e;
 
             var changed = new List<string>();
 

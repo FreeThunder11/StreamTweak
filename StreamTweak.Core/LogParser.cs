@@ -213,8 +213,12 @@ namespace StreamTweak
 
             if (!string.IsNullOrEmpty(dir)) return dir;
 
-            // Try Uninstall entries
-            return FindInUninstallKeys(appName);
+            // Try Uninstall entries (InstallLocation, then DisplayIcon)
+            dir = FindInUninstallKeys(appName);
+            if (!string.IsNullOrEmpty(dir)) return dir;
+
+            // Try known Windows service ImagePath (e.g. ...\tools\sunshinesvc.exe)
+            return FindInstallDirFromServices(appName);
         }
 
         private static string? ReadRegistryInstallDir(string subKey)
@@ -272,6 +276,14 @@ namespace StreamTweak
                                 VerboseLog($"Uninstall registry: found {appName} → {installDir}");
                                 return installDir;
                             }
+
+                            string? displayIcon = subKey.GetValue("DisplayIcon") as string;
+                            string? iconDir = ExtractDirectoryFromCommand(displayIcon);
+                            if (!string.IsNullOrEmpty(iconDir) && Directory.Exists(iconDir))
+                            {
+                                VerboseLog($"Uninstall DisplayIcon: found {appName} → {iconDir}");
+                                return iconDir;
+                            }
                         }
                         catch { }
                     }
@@ -279,6 +291,56 @@ namespace StreamTweak
                 catch { }
             }
             return null;
+        }
+
+        private static string? FindInstallDirFromServices(string appName)
+        {
+            string[] candidates = appName.Equals("Apollo", StringComparison.OrdinalIgnoreCase)
+                               || appName.Equals("Vibepollo", StringComparison.OrdinalIgnoreCase)
+                ? new[] { "ApolloService", $"{appName}Service" }
+                : new[] { "SunshineService", $"{appName}Service" };
+
+            foreach (string serviceName in candidates)
+            {
+                try
+                {
+                    using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}");
+                    string? imagePath = key?.GetValue("ImagePath") as string;
+                    string? dir = ExtractDirectoryFromCommand(imagePath);
+                    if (string.IsNullOrEmpty(dir)) continue;
+
+                    // Service binary typically lives in <installDir>\tools\sunshinesvc.exe.
+                    string? parent = Path.GetFileName(dir.TrimEnd(Path.DirectorySeparatorChar))
+                        .Equals("tools", StringComparison.OrdinalIgnoreCase)
+                        ? Path.GetDirectoryName(dir.TrimEnd(Path.DirectorySeparatorChar))
+                        : dir;
+                    if (!string.IsNullOrEmpty(parent) && File.Exists(Path.Combine(parent, "sunshine.exe")))
+                        return parent;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        private static string? ExtractDirectoryFromCommand(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            string s = raw.Trim();
+            if (s.StartsWith('"'))
+            {
+                int close = s.IndexOf('"', 1);
+                if (close > 1) s = s.Substring(1, close - 1);
+            }
+            else
+            {
+                int exe = s.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+                if (exe > 0) s = s.Substring(0, exe + 4);
+            }
+            int comma = s.LastIndexOf(',');
+            if (comma > 0 && comma > s.LastIndexOf('\\'))
+                s = s.Substring(0, comma);
+            try { return Path.GetDirectoryName(s.Trim()); }
+            catch { return null; }
         }
 
         #endregion
@@ -668,6 +730,32 @@ namespace StreamTweak
             return null;
         }
 
+        internal static string? PickServerExecutable(string appName, IEnumerable<string> exePaths)
+        {
+            var candidates = exePaths
+                .Where(f => !string.IsNullOrWhiteSpace(f))
+                .Where(f =>
+                {
+                    string stem = Path.GetFileNameWithoutExtension(f);
+                    return !stem.StartsWith("unins", StringComparison.OrdinalIgnoreCase)
+                        && !stem.StartsWith("uninstall", StringComparison.OrdinalIgnoreCase)
+                        && !stem.StartsWith("vc_redist", StringComparison.OrdinalIgnoreCase)
+                        && !stem.StartsWith("dxsetup", StringComparison.OrdinalIgnoreCase)
+                        && !stem.Equals("sunshinesvc", StringComparison.OrdinalIgnoreCase);
+                })
+                .ToList();
+
+            return candidates.FirstOrDefault(f =>
+                       Path.GetFileName(f).Equals("sunshine.exe", StringComparison.OrdinalIgnoreCase))
+                ?? candidates.FirstOrDefault(f =>
+                       Path.GetFileNameWithoutExtension(f).Equals(appName, StringComparison.OrdinalIgnoreCase))
+                ?? candidates.FirstOrDefault(f =>
+                       Path.GetFileNameWithoutExtension(f).Contains(appName, StringComparison.OrdinalIgnoreCase))
+                ?? candidates.FirstOrDefault(f =>
+                       Path.GetFileNameWithoutExtension(f).Contains("sunshine", StringComparison.OrdinalIgnoreCase))
+                ?? candidates.FirstOrDefault();
+        }
+
         private static StreamingAppInfo? BuildStreamingAppInfo(string appName, string installDir)
         {
             var info = new StreamingAppInfo { AppName = appName };
@@ -675,9 +763,7 @@ namespace StreamTweak
             try
             {
                 var exes = Directory.GetFiles(installDir, "*.exe", SearchOption.TopDirectoryOnly);
-                info.ExePath = exes.FirstOrDefault(f =>
-                    Path.GetFileNameWithoutExtension(f).Contains(appName, StringComparison.OrdinalIgnoreCase))
-                    ?? exes.FirstOrDefault();
+                info.ExePath = PickServerExecutable(appName, exes);
             }
             catch { }
 

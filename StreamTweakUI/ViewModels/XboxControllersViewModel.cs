@@ -118,27 +118,39 @@ namespace StreamTweak.ViewModels
 
         public void Start(DispatcherQueue dq)
         {
+            if (_timer != null) return;
             _dq = dq;
             RawGameController.RawGameControllerAdded += OnControllersChanged;
             RawGameController.RawGameControllerRemoved += OnControllersChanged;
+            StreamTweak.Services.AppStateService.Instance.MainWindowVisibilityChanged += OnWindowVisibilityChanged;
             // The charge moves slowly and the adapter tells no one when it does: once every 30 s.
             _timer = dq.CreateTimer();
             _timer.Interval = TimeSpan.FromSeconds(30);
-            _timer.Tick += (_, _) => _ = RefreshAsync();
+            _timer.Tick += (_, _) => { if (StreamTweak.Services.AppStateService.Instance.IsMainWindowVisible) _ = RefreshAsync(); };
             _timer.Start();
-            _ = RefreshAsync();
+            if (StreamTweak.Services.AppStateService.Instance.IsMainWindowVisible) _ = RefreshAsync();
         }
 
         public void Stop()
         {
             RawGameController.RawGameControllerAdded -= OnControllersChanged;
             RawGameController.RawGameControllerRemoved -= OnControllersChanged;
+            StreamTweak.Services.AppStateService.Instance.MainWindowVisibilityChanged -= OnWindowVisibilityChanged;
             _timer?.Stop();
             _timer = null;
         }
 
+        private void OnWindowVisibilityChanged(object? sender, bool visible)
+        {
+            if (visible) _dq?.TryEnqueue(() => _ = RefreshAsync());
+        }
+
         // Windows.Gaming.Input raises these on its own threads.
-        private void OnControllersChanged(object? sender, RawGameController e) => _dq?.TryEnqueue(() => _ = RefreshAsync());
+        private void OnControllersChanged(object? sender, RawGameController e)
+        {
+            if (StreamTweak.Services.AppStateService.Instance.IsMainWindowVisible)
+                _dq?.TryEnqueue(() => _ = RefreshAsync());
+        }
 
         // ── Reading ──────────────────────────────────────────────────────────────
 

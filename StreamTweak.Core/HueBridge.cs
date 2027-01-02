@@ -70,7 +70,8 @@ namespace StreamTweak
 
         private readonly HttpClient _http;
         private readonly string? _expectedId;
-        private X509Certificate2? _lastCert;
+        private string? _lastCertHash;
+        private string? _lastCertCn;
         private bool _lastFromSignify;
 
         /// <summary>
@@ -160,13 +161,14 @@ IYSgwwxHXm73/JgcU9lAM6c8Bmu3UE3kBIUwBs1qXFw=
         private bool CheckCertificate(object sender, X509Certificate? cert, X509Chain? chain, SslPolicyErrors errors)
         {
             if (cert == null) return false;
-            var c2 = new X509Certificate2(cert);
-            _lastCert = c2;
+            using var c2 = new X509Certificate2(cert);
             string hash = Hash(c2);
+            string cn = c2.GetNameInfo(X509NameType.SimpleName, false) ?? "";
+            _lastCertHash = hash;
+            _lastCertCn = cn;
             if (PinnedCert != null && string.Equals(hash, PinnedCert, StringComparison.OrdinalIgnoreCase)) return true;
             _lastFromSignify = FromSignify(c2, chain);
             if (PinnedCert == null) return _lastFromSignify;
-            string cn = c2.GetNameInfo(X509NameType.SimpleName, false) ?? "";
             if (_lastFromSignify && _expectedId != null && string.Equals(cn, _expectedId, StringComparison.OrdinalIgnoreCase))
             {
                 DebugLogger.Log($"[Hue] The bridge {cn} presents a new certificate from Signify — taken over as the pin");
@@ -248,7 +250,7 @@ IYSgwwxHXm73/JgcU9lAM6c8Bmu3UE3kBIUwBs1qXFw=
         // ── Pairing ────────────────────────────────────────────────────────────
 
         /// <summary>SHA-256 (hex) of the certificate the last connection presented; null before one.</summary>
-        public string? PresentedCert => _lastCert == null ? null : Hash(_lastCert);
+        public string? PresentedCert => _lastCertHash;
 
         /// <summary>
         /// 10.5.0: the bridge's id, only when the certificate it presents is named after it — the same
@@ -258,8 +260,8 @@ IYSgwwxHXm73/JgcU9lAM6c8Bmu3UE3kBIUwBs1qXFw=
         /// </summary>
         public async Task<string?> ReadVerifiedIdAsync(CancellationToken ct = default)
         {
-            if (!await ReadIdentityAsync(ct) || _lastCert == null) return null;
-            string cn = _lastCert.GetNameInfo(X509NameType.SimpleName, false) ?? "";
+            if (!await ReadIdentityAsync(ct) || _lastCertHash == null) return null;
+            string cn = _lastCertCn ?? "";
             return string.Equals(cn, BridgeId, StringComparison.OrdinalIgnoreCase) ? BridgeId : null;
         }
 
@@ -284,17 +286,17 @@ IYSgwwxHXm73/JgcU9lAM6c8Bmu3UE3kBIUwBs1qXFw=
         public async Task<string?> PairAsync(string deviceType, TimeSpan window, CancellationToken ct = default)
         {
             PairFailure = "no_bridge";
-            if (!await ReadIdentityAsync(ct) || _lastCert == null)
+            if (!await ReadIdentityAsync(ct) || _lastCertHash == null)
             {
                 // TLS refused by CheckCertificate: something answered, but not with Signify's certificate.
-                if (_lastCert != null && !_lastFromSignify)
+                if (_lastCertHash != null && !_lastFromSignify)
                 {
                     DebugLogger.Log($"[Hue] {Address} does not present a certificate from Signify (a bridge on software older than May 2025 does not either: update it in the Hue app) — not pairing");
                     PairFailure = "bad_cert";
                 }
                 return null;
             }
-            string cn = _lastCert.GetNameInfo(X509NameType.SimpleName, false) ?? "";
+            string cn = _lastCertCn ?? "";
             if (!string.Equals(cn, BridgeId, StringComparison.OrdinalIgnoreCase))
             {
                 DebugLogger.Log($"[Hue] Certificate name '{cn}' is not the bridge id '{BridgeId}': not pairing");
@@ -302,7 +304,7 @@ IYSgwwxHXm73/JgcU9lAM6c8Bmu3UE3kBIUwBs1qXFw=
                 return null;
             }
             PairFailure = "timeout";
-            string certHash = Hash(_lastCert);
+            string certHash = _lastCertHash;
             string body = new JsonObject { ["devicetype"] = deviceType }.ToJsonString();
             var deadline = DateTime.UtcNow + window;
             while (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
@@ -312,7 +314,7 @@ IYSgwwxHXm73/JgcU9lAM6c8Bmu3UE3kBIUwBs1qXFw=
                     using var resp = await _http.PostAsync($"https://{Address}/api", new StringContent(body, Encoding.UTF8, "application/json"), ct);
                     var arr = JsonNode.Parse(await resp.Content.ReadAsStringAsync(ct)) as JsonArray;
                     string? key = arr?[0]?["success"]?["username"]?.GetValue<string>();
-                    if (!string.IsNullOrEmpty(key) && _lastCert != null && Hash(_lastCert) == certHash)
+                    if (!string.IsNullOrEmpty(key) && _lastCertHash == certHash)
                     {
                         PinnedCert = certHash;
                         PairFailure = "";

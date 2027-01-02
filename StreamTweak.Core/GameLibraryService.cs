@@ -103,15 +103,18 @@ namespace StreamTweak
                 // 5. Merge with persisted state so Enabled flags survive re-syncs.
                 //    Match by: SteamAppId (Steam) → StoreId (non-Steam) → Name (fallback)
                 var autoEntries = state.Games.Where(e => !e.IsManual).ToList();
-                var oldByAppId = autoEntries
-                    .Where(e => e.SteamAppId != null)
-                    .ToDictionary(e => e.SteamAppId!, StringComparer.OrdinalIgnoreCase);
-                var oldByStoreId = autoEntries
-                    .Where(e => e.SteamAppId == null && e.StoreId != null)
-                    .ToDictionary(e => $"{e.Store}:{e.StoreId}", StringComparer.OrdinalIgnoreCase);
-                var oldByName = autoEntries
-                    .Where(e => e.SteamAppId == null && e.StoreId == null)
-                    .ToDictionary(e => e.Name, StringComparer.OrdinalIgnoreCase);
+                var oldByAppId = new Dictionary<string, GameLibraryEntry>(StringComparer.OrdinalIgnoreCase);
+                var oldByStoreId = new Dictionary<string, GameLibraryEntry>(StringComparer.OrdinalIgnoreCase);
+                var oldByName = new Dictionary<string, GameLibraryEntry>(StringComparer.OrdinalIgnoreCase);
+                foreach (var e in autoEntries)
+                {
+                    if (e.SteamAppId != null)
+                        oldByAppId.TryAdd(e.SteamAppId, e);
+                    else if (e.StoreId != null)
+                        oldByStoreId.TryAdd($"{e.Store}:{e.StoreId}", e);
+                    else if (!string.IsNullOrWhiteSpace(e.Name))
+                        oldByName.TryAdd(e.Name, e);
+                }
 
                 var mergedGames = games.Select(g =>
                 {

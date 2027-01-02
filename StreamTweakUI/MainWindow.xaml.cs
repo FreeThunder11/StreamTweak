@@ -574,6 +574,13 @@ namespace StreamTweak
         /// Once a second: the state pill (idle, or the game being streamed and for how long).
         /// Every few seconds, off the UI thread: the link speed and the Tailscale address.
         /// </summary>
+        private readonly SolidColorBrush _livePillBg     = new(Color.FromArgb(0x21, 0x4a, 0xde, 0x80));
+        private readonly SolidColorBrush _livePillBorder = new(Color.FromArgb(0x59, 0x4a, 0xde, 0x80));
+        private readonly SolidColorBrush _livePillFg     = new(Color.FromArgb(0xFF, 0x86, 0xef, 0xac));
+        private readonly SolidColorBrush _idlePillBg     = new(Color.FromArgb(0x0D, 0xFF, 0xFF, 0xFF));
+        private readonly SolidColorBrush _idlePillBorder = new(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF));
+        private readonly SolidColorBrush _idlePillFg     = new(Color.FromArgb(0xFF, 0xC8, 0xCF, 0xCB));
+
         private void RefreshTitleBarState()
         {
             bool live = AppStateService.Instance.IsSessionActive;
@@ -584,16 +591,16 @@ namespace StreamTweak
                 string clock = $"{(int)d.TotalHours}:{d.Minutes:00}:{d.Seconds:00}";
                 string? game = SessionLogger.CurrentGameName(TimeSpan.FromSeconds(20));
                 StatePillText.Text = string.IsNullOrEmpty(game) ? $"Streaming · {clock}" : $"{game} · {clock}";
-                StatePill.Background  = new SolidColorBrush(Color.FromArgb(0x21, 0x4a, 0xde, 0x80));
-                StatePill.BorderBrush = new SolidColorBrush(Color.FromArgb(0x59, 0x4a, 0xde, 0x80));
-                StatePillText.Foreground = new SolidColorBrush(Color.FromArgb(0xFF, 0x86, 0xef, 0xac));
+                StatePill.Background     = _livePillBg;
+                StatePill.BorderBrush    = _livePillBorder;
+                StatePillText.Foreground = _livePillFg;
             }
             else
             {
-                StatePillText.Text = "Host ready";
-                StatePill.Background  = new SolidColorBrush(Color.FromArgb(0x0D, 0xFF, 0xFF, 0xFF));
-                StatePill.BorderBrush = new SolidColorBrush(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF));
-                StatePillText.Foreground = new SolidColorBrush(Color.FromArgb(0xFF, 0xC8, 0xCF, 0xCB));
+                StatePillText.Text       = "Host ready";
+                StatePill.Background     = _idlePillBg;
+                StatePill.BorderBrush    = _idlePillBorder;
+                StatePillText.Foreground = _idlePillFg;
             }
 
             // Link every 3 s, Tailscale every 30 s — both read network interfaces, so they run
@@ -662,9 +669,16 @@ namespace StreamTweak
         {
             try
             {
-                string adapterName = Services.ConfigService.Get("NetworkAdapterName", "Ethernet");
-                var ni = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
-                    .FirstOrDefault(n => n.Name.Equals(adapterName, StringComparison.OrdinalIgnoreCase));
+                string adapterName = (Application.Current as App)?.ActiveAdapterName
+                    ?? Services.ConfigService.Get("NetworkAdapterName", "Ethernet");
+                var all = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces();
+                var ni = all.FirstOrDefault(n => n.Name.Equals(adapterName, StringComparison.OrdinalIgnoreCase));
+                if (ni == null || ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up)
+                {
+                    var physical = NetworkManager.GetPhysicalAdapterNames();
+                    ni = all.FirstOrDefault(n => n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up
+                                              && physical.Contains(n.Name, StringComparer.OrdinalIgnoreCase));
+                }
                 if (ni == null || ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up)
                     return (null, null);
                 long mbps = ni.Speed / 1_000_000;

@@ -33,9 +33,13 @@ namespace StreamTweak
             List<DiscoveredGame> games,
             IReadOnlyList<GameLibraryEntry> existingEntries)
         {
-            var stateByAppId = existingEntries
-                .Where(e => e.SteamAppId != null)
-                .ToDictionary(e => e.SteamAppId!, StringComparer.OrdinalIgnoreCase);
+            var stateByAppId = new Dictionary<string, GameLibraryEntry>(StringComparer.OrdinalIgnoreCase);
+            foreach (var e in existingEntries)
+            {
+                if (e.SteamAppId == null) continue;
+                if (!stateByAppId.TryGetValue(e.SteamAppId, out var prev) || (!prev.UserRenamed && e.UserRenamed))
+                    stateByAppId[e.SteamAppId] = e;
+            }
 
             // Separate Steam vs non-Steam
             var result = new List<DiscoveredGame>();

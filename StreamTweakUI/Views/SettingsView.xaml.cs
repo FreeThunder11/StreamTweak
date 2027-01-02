@@ -43,6 +43,7 @@ namespace StreamTweak.Views
             if (auth != null && _bridgeClientsHandler != null)
                 auth.ClientsChanged -= _bridgeClientsHandler;
             _bridgeClientsHandler = null;
+            ViewModel.Unsubscribe();
         }
 
         private void ApproveClient_Click(object sender, RoutedEventArgs e)

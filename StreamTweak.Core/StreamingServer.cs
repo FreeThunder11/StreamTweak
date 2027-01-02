@@ -77,11 +77,17 @@ namespace StreamTweak
             try
             {
                 using var session = CimSession.Create(null);
-                var svc = session.QueryInstances(@"root\cimv2", "WQL",
-                    $"SELECT PathName, DisplayName, State FROM Win32_Service WHERE Name = '{name}'").FirstOrDefault();
-                return (svc?.CimInstanceProperties["PathName"]?.Value as string,
-                        svc?.CimInstanceProperties["DisplayName"]?.Value as string,
-                        svc?.CimInstanceProperties["State"]?.Value as string ?? "");
+                foreach (var svc in session.QueryInstances(@"root\cimv2", "WQL",
+                    $"SELECT PathName, DisplayName, State FROM Win32_Service WHERE Name = '{name}'"))
+                {
+                    using (svc)
+                    {
+                        return (svc.CimInstanceProperties["PathName"]?.Value as string,
+                                svc.CimInstanceProperties["DisplayName"]?.Value as string,
+                                svc.CimInstanceProperties["State"]?.Value as string ?? "");
+                    }
+                }
+                return (null, null, "");
             }
             catch { return (null, null, ""); }
         }

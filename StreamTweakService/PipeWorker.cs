@@ -156,21 +156,27 @@ public class PipeWorker : BackgroundService
                             await writer.WriteLineAsync("ERROR:missing fields");
                             return;
                         }
-                        if (!IsAllowedAppsJsonPath(cmd.Path))
+                        if (!ServicePathGuard.IsAllowedAppsJsonWritePath(
+                                cmd.Path, _allowedBasePaths, _allowedAppNames, out string targetPath))
                         {
                             await writer.WriteLineAsync("ERROR:path not allowed");
                             return;
                         }
                         try
                         {
-                            Directory.CreateDirectory(Path.GetDirectoryName(cmd.Path)!);
-                            File.WriteAllText(cmd.Path, cmd.Content, System.Text.Encoding.UTF8);
-                            _logger.LogInformation("WriteFile OK: {Path}", cmd.Path);
+                            Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+                            if (!ServicePathGuard.HasNoReparsePoints(targetPath))
+                            {
+                                await writer.WriteLineAsync("ERROR:path not allowed");
+                                return;
+                            }
+                            File.WriteAllText(targetPath, cmd.Content, System.Text.Encoding.UTF8);
+                            _logger.LogInformation("WriteFile OK: {Path}", targetPath);
                             await writer.WriteLineAsync("OK");
                         }
                         catch (Exception ex)
                         {
-                            _logger.LogError(ex, "WriteFile failed: {Path}", cmd.Path);
+                            _logger.LogError(ex, "WriteFile failed: {Path}", targetPath);
                             await writer.WriteLineAsync($"ERROR:{ex.Message}");
                         }
                         break;
@@ -183,7 +189,8 @@ public class PipeWorker : BackgroundService
                             await writer.WriteLineAsync("ERROR:missing fields");
                             return;
                         }
-                        if (!IsAllowedHostAssetsDir(cmd.AssetsDir) ||
+                        if (!ServicePathGuard.IsAllowedAssetDirectory(
+                                cmd.AssetsDir, _allowedBasePaths, _allowedAppNames, out string swapDir) ||
                             !IsBundledTile(cmd.DesktopSource, "desktop.png") ||
                             !IsBundledTile(cmd.SteamSource, "steam.png"))
                         {
@@ -192,13 +199,13 @@ public class PipeWorker : BackgroundService
                         }
                         try
                         {
-                            SwapAssets(cmd.AssetsDir, cmd.DesktopSource, cmd.SteamSource);
-                            _logger.LogInformation("SwapAssets OK: {Dir}", cmd.AssetsDir);
+                            SwapAssets(swapDir, cmd.DesktopSource, cmd.SteamSource);
+                            _logger.LogInformation("SwapAssets OK: {Dir}", swapDir);
                             await writer.WriteLineAsync("OK");
                         }
                         catch (Exception ex)
                         {
-                            _logger.LogError(ex, "SwapAssets failed: {Dir}", cmd.AssetsDir);
+                            _logger.LogError(ex, "SwapAssets failed: {Dir}", swapDir);
                             await writer.WriteLineAsync($"ERROR:{ex.Message}");
                         }
                         break;
@@ -209,20 +216,21 @@ public class PipeWorker : BackgroundService
                             await writer.WriteLineAsync("ERROR:missing fields");
                             return;
                         }
-                        if (!IsAllowedHostAssetsDir(cmd.AssetsDir))
+                        if (!ServicePathGuard.IsAllowedAssetDirectory(
+                                cmd.AssetsDir, _allowedBasePaths, _allowedAppNames, out string restoreDir))
                         {
                             await writer.WriteLineAsync("ERROR:path not allowed");
                             return;
                         }
                         try
                         {
-                            RestoreAssets(cmd.AssetsDir);
-                            _logger.LogInformation("RestoreAssets OK: {Dir}", cmd.AssetsDir);
+                            RestoreAssets(restoreDir);
+                            _logger.LogInformation("RestoreAssets OK: {Dir}", restoreDir);
                             await writer.WriteLineAsync("OK");
                         }
                         catch (Exception ex)
                         {
-                            _logger.LogError(ex, "RestoreAssets failed: {Dir}", cmd.AssetsDir);
+                            _logger.LogError(ex, "RestoreAssets failed: {Dir}", restoreDir);
                             await writer.WriteLineAsync($"ERROR:{ex.Message}");
                         }
                         break;
@@ -326,60 +334,6 @@ public class PipeWorker : BackgroundService
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
     };
 
-    private static bool IsAllowedAppsJsonPath(string path)
-    {
-        if (!path.EndsWith("apps.json", StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        string normalized = Path.GetFullPath(path);
-
-        bool hasAppName = _allowedAppNames.Any(app =>
-            normalized.Contains(Path.DirectorySeparatorChar + app + Path.DirectorySeparatorChar,
-                StringComparison.OrdinalIgnoreCase));
-
-        return hasAppName && IsUnderAllowedBase(normalized);
-    }
-
-    /// <summary>
-    /// True when <paramref name="normalized"/> sits under one of the allowed base
-    /// directories. The base must be followed by a directory separator (or be an exact
-    /// match) so that a sibling like "C:\Program FilesEvil" cannot pass a naive
-    /// StartsWith("C:\Program Files") prefix check.
-    /// </summary>
-    private static bool IsUnderAllowedBase(string normalized)
-    {
-        return _allowedBasePaths.Any(b =>
-        {
-            if (string.IsNullOrEmpty(b)) return false;
-            string baseDir = b.TrimEnd(Path.DirectorySeparatorChar);
-            return normalized.Equals(baseDir, StringComparison.OrdinalIgnoreCase)
-                || normalized.StartsWith(baseDir + Path.DirectorySeparatorChar,
-                    StringComparison.OrdinalIgnoreCase);
-        });
-    }
-
-    /// <summary>
-    /// Security check for host-tile asset operations:
-    ///  - the directory must end with "\assets"
-    ///  - must contain one of the known streaming-server app names as a directory component
-    ///  - must sit under a known base path (Program Files / ProgramData / AppData)
-    /// </summary>
-    private static bool IsAllowedHostAssetsDir(string dir)
-    {
-        string normalized;
-        try { normalized = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar); }
-        catch { return false; }
-
-        if (!normalized.EndsWith(Path.DirectorySeparatorChar + "assets", StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        bool hasAppName = _allowedAppNames.Any(app =>
-            normalized.Contains(Path.DirectorySeparatorChar + app + Path.DirectorySeparatorChar,
-                StringComparison.OrdinalIgnoreCase));
-
-        return hasAppName && IsUnderAllowedBase(normalized);
-    }
-
     /// <summary>
     /// Security check for SWAPASSETS sources: the only pictures the service copies are the two
     /// StreamTweak installs in its own Resources folder (admin-only, beside the service). Any
@@ -410,12 +364,17 @@ public class PipeWorker : BackgroundService
         try
         {
             using var session = CimSession.Create(null);
-            var settings = session.QueryInstances(@"root\StandardCimv2", "WQL",
-                    "SELECT Name, ValidRegistryValues FROM MSFT_NetAdapterAdvancedPropertySettingData " +
-                    "WHERE RegistryKeyword = '*SpeedDuplex'")
-                .Select(i => (Name: i.CimInstanceProperties["Name"].Value as string ?? string.Empty,
-                              Valid: i.CimInstanceProperties["ValidRegistryValues"].Value as string[]))
-                .ToList();
+            var settings = new List<(string Name, string[]? Valid)>();
+            foreach (var i in session.QueryInstances(@"root\StandardCimv2", "WQL",
+                "SELECT Name, ValidRegistryValues FROM MSFT_NetAdapterAdvancedPropertySettingData " +
+                "WHERE RegistryKeyword = '*SpeedDuplex'"))
+            {
+                using (i)
+                {
+                    settings.Add((i.CimInstanceProperties["Name"].Value as string ?? string.Empty,
+                                  i.CimInstanceProperties["ValidRegistryValues"].Value as string[]));
+                }
+            }
             return MatchesSpeedSetting(adapterName, registryValue, settings);
         }
         catch (Exception ex)
@@ -464,6 +423,9 @@ public class PipeWorker : BackgroundService
         {
             string original = Path.Combine(assetsDir, tileName);
             string backup   = Path.Combine(assetsDir, Path.GetFileNameWithoutExtension(tileName) + "_backup.png");
+            if (!ServicePathGuard.HasNoReparsePoints(original) ||
+                !ServicePathGuard.HasNoReparsePoints(backup))
+                throw new UnauthorizedAccessException($"Refusing to follow reparse point in {assetsDir}");
 
             // Only create a backup if one isn't already present AND an original file exists.
             // Re-running Swap on an already-swapped directory must not overwrite the backup.
@@ -485,6 +447,9 @@ public class PipeWorker : BackgroundService
         {
             string original = Path.Combine(assetsDir, tileName);
             string backup   = Path.Combine(assetsDir, Path.GetFileNameWithoutExtension(tileName) + "_backup.png");
+            if (!ServicePathGuard.HasNoReparsePoints(original) ||
+                !ServicePathGuard.HasNoReparsePoints(backup))
+                throw new UnauthorizedAccessException($"Refusing to follow reparse point in {assetsDir}");
 
             if (File.Exists(original))
                 File.Delete(original);
@@ -509,17 +474,24 @@ public class PipeWorker : BackgroundService
                            $"WHERE Name = '{safeAdapterName}' AND RegistryKeyword = '*SpeedDuplex'";
 
             var instances = session.QueryInstances(@"root\StandardCimv2", "WQL", query).ToList();
-            if (instances.Count == 0) return false;
-
-            var instance = instances[0];
-            instance.CimInstanceProperties["RegistryValue"].Value = registryValue;
-            session.ModifyInstance(instance);
+            try
+            {
+                if (instances.Count == 0) return false;
+                var instance = instances[0];
+                instance.CimInstanceProperties["RegistryValue"].Value = registryValue;
+                session.ModifyInstance(instance);
+            }
+            finally { foreach (var inst in instances) inst.Dispose(); }
 
             // Restart the adapter to apply the new speed
             string adapterQuery = $"SELECT * FROM MSFT_NetAdapter WHERE Name = '{safeAdapterName}'";
             var adapters = session.QueryInstances(@"root\StandardCimv2", "WQL", adapterQuery).ToList();
-            if (adapters.Count > 0)
-                session.InvokeMethod(adapters[0], "Restart", null);
+            try
+            {
+                if (adapters.Count > 0)
+                    session.InvokeMethod(adapters[0], "Restart", null);
+            }
+            finally { foreach (var inst in adapters) inst.Dispose(); }
 
             _logger.LogInformation("CIM speed change applied successfully.");
             return true;

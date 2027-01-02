@@ -167,19 +167,25 @@ namespace StreamTweak
 
         // ── Lookup builders ───────────────────────────────────────────────────────
 
-        private static Dictionary<string, string> BuildExeLookup(IReadOnlyList<GameLibraryEntry> games)
+        internal static Dictionary<string, string> BuildExeLookup(IReadOnlyList<GameLibraryEntry> games)
         {
             var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var g in games)
             {
-                if (string.IsNullOrEmpty(g.ExePath)) continue;
-                try
+                var support = SupportExesFor(g.Store ?? "");
+                // Prefer the real game executable behind a launcher (GOG 10.4.0) before ExePath.
+                foreach (var candidate in new[] { g.GameExePath, g.ExePath })
                 {
-                    string key = Path.GetFileNameWithoutExtension(g.ExePath).ToLowerInvariant();
-                    if (!string.IsNullOrEmpty(key) && !dict.ContainsKey(key))
-                        dict[key] = g.Name;
+                    if (string.IsNullOrEmpty(candidate) || !candidate.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    try
+                    {
+                        string key = Path.GetFileNameWithoutExtension(candidate).ToLowerInvariant();
+                        if (!string.IsNullOrEmpty(key) && !support.Contains(key) && !dict.ContainsKey(key))
+                            dict[key] = g.Name;
+                    }
+                    catch { /* malformed path — skip */ }
                 }
-                catch { /* malformed path — skip */ }
             }
             return dict;
         }

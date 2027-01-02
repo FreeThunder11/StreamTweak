@@ -56,9 +56,11 @@ namespace StreamTweak
             if (!IsEnabled || _activatedThisSession) return;
             _cts?.Cancel();
             _cts?.Dispose();
-            _cts = new CancellationTokenSource();
+            var cts = new CancellationTokenSource();
+            _cts = cts;
+            var token = cts.Token;
             int waitSeconds = isRetrospective ? 5 : WaitSeconds;
-            _ = Task.Run(() => DelayedEnableSpatialAudioAsync(_cts.Token, waitSeconds));
+            _ = Task.Run(() => DelayedEnableSpatialAudioAsync(token, waitSeconds));
             NotifyStatus(isRetrospective
                 ? $"Active session detected — activating in {waitSeconds}s…"
                 : $"Stream detected — waiting {waitSeconds}s…");

@@ -83,8 +83,11 @@ namespace StreamTweak
                 var instances = session.QueryInstances(@"root\StandardCimv2", "WQL", query);
                 foreach (var instance in instances)
                 {
-                    string? name = instance.CimInstanceProperties["Name"].Value?.ToString();
-                    if (!string.IsNullOrEmpty(name)) physicalNames.Add(name);
+                    using (instance)
+                    {
+                        string? name = instance.CimInstanceProperties["Name"].Value?.ToString();
+                        if (!string.IsNullOrEmpty(name)) physicalNames.Add(name);
+                    }
                 }
             }
             catch { }
@@ -159,14 +162,17 @@ namespace StreamTweak
 
                 foreach (var instance in instances)
                 {
-                    string? display = instance.CimInstanceProperties["DisplayValue"].Value?.ToString();
-                    string? registry = instance.CimInstanceProperties["RegistryValue"].Value switch
+                    using (instance)
                     {
-                        string[] arr when arr.Length > 0 => arr[0],
-                        var v => v?.ToString()
-                    };
-                    if (string.IsNullOrEmpty(display) || string.IsNullOrEmpty(registry)) break;
-                    return ToOption(display, registry);
+                        string? display = instance.CimInstanceProperties["DisplayValue"].Value?.ToString();
+                        string? registry = instance.CimInstanceProperties["RegistryValue"].Value switch
+                        {
+                            string[] arr when arr.Length > 0 => arr[0],
+                            var v => v?.ToString()
+                        };
+                        if (string.IsNullOrEmpty(display) || string.IsNullOrEmpty(registry)) break;
+                        return ToOption(display, registry);
+                    }
                 }
             }
             catch { }
@@ -189,15 +195,18 @@ namespace StreamTweak
 
                 foreach (var instance in instances)
                 {
-                    var displays = instance.CimInstanceProperties["ValidDisplayValues"].Value as string[];
-                    var registries = instance.CimInstanceProperties["ValidRegistryValues"].Value as string[];
-
-                    if (displays != null && registries != null && displays.Length == registries.Length)
+                    using (instance)
                     {
-                        for (int i = 0; i < displays.Length; i++)
-                            options.Add(ToOption(displays[i], registries[i]));
+                        var displays = instance.CimInstanceProperties["ValidDisplayValues"].Value as string[];
+                        var registries = instance.CimInstanceProperties["ValidRegistryValues"].Value as string[];
+
+                        if (displays != null && registries != null && displays.Length == registries.Length)
+                        {
+                            for (int i = 0; i < displays.Length; i++)
+                                options.Add(ToOption(displays[i], registries[i]));
+                        }
+                        break;
                     }
-                    break;
                 }
             }
             catch { }

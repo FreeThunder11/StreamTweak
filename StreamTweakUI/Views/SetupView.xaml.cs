@@ -29,6 +29,8 @@ namespace StreamTweak.Views
         // Guard: true while we programmatically set the audio toggles.
         private bool _updatingToggles;
         private Action? _bridgeClientsHandler;
+        private readonly HashSet<string> _initializedTabs = new(StringComparer.OrdinalIgnoreCase);
+        private string? _activeTab;
 
         public SetupView()
         {
@@ -43,29 +45,6 @@ namespace StreamTweak.Views
         protected override void OnNavigatedTo(NavigationEventArgs e)
         {
             base.OnNavigatedTo(e);
-
-            Clients.Load();
-            var auth = AppStateService.Instance.BridgeAuth;
-            if (auth != null)
-            {
-                _bridgeClientsHandler = () => DispatcherQueue.TryEnqueue(Clients.RefreshBridgeClients);
-                auth.ClientsChanged += _bridgeClientsHandler;
-            }
-
-            _ = Net.InitializeAsync();
-            Net.StartSpeedRefresh();
-            Net.RefreshTailscale();
-
-            Aud.PropertyChanged += OnAudioPropertyChanged;
-            _ = Aud.InitializeAsync();
-
-            // NVIDIA Sentinel is NVIDIA-only (MainWindow hides its item on AMD/Intel).
-            if (AppStateService.Instance.NvidiaSentinel?.IsNvidiaAvailable == true) _ = Nv.InitializeAsync();
-
-            AppsVm.Load();
-            Hue.Start(DispatcherQueue);
-            Xbox.Start(DispatcherQueue);
-
             // The sidebar item's tag: Clients, Network, Apps, Audio, Sentinel, Hue or Xbox.
             ShowTab(e.Parameter as string ?? "Clients");
         }
@@ -73,20 +52,88 @@ namespace StreamTweak.Views
         protected override void OnNavigatedFrom(NavigationEventArgs e)
         {
             base.OnNavigatedFrom(e);
+            StopTab(_activeTab);
+            _activeTab = null;
 
-            var auth = AppStateService.Instance.BridgeAuth;
-            if (auth != null && _bridgeClientsHandler != null)
-                auth.ClientsChanged -= _bridgeClientsHandler;
-            _bridgeClientsHandler = null;
+            if (_initializedTabs.Remove("Clients"))
+            {
+                var auth = AppStateService.Instance.BridgeAuth;
+                if (auth != null && _bridgeClientsHandler != null)
+                    auth.ClientsChanged -= _bridgeClientsHandler;
+                _bridgeClientsHandler = null;
+                Clients.Unsubscribe();
+            }
+            if (_initializedTabs.Remove("Network")) Net.Unsubscribe();
+            if (_initializedTabs.Remove("Audio"))
+            {
+                Aud.PropertyChanged -= OnAudioPropertyChanged;
+                Aud.Unsubscribe();
+            }
+            if (_initializedTabs.Remove("Sentinel")) Nv.Cleanup();
+            if (_initializedTabs.Remove("Apps")) AppsVm.Unsubscribe();
+            _initializedTabs.Clear();
+        }
 
-            Net.StopSpeedRefresh();
-            Net.Unsubscribe();
-            Aud.PropertyChanged -= OnAudioPropertyChanged;
-            Aud.Unsubscribe();
-            Nv.Cleanup();
-            AppsVm.Unsubscribe();
-            Hue.Stop();
-            Xbox.Stop();
+        private void StartTab(string tab)
+        {
+            switch (tab)
+            {
+                case "Network":
+                    if (_initializedTabs.Add("Network"))
+                    {
+                        _ = Net.InitializeAsync();
+                        Net.RefreshTailscale();
+                    }
+                    Net.StartSpeedRefresh();
+                    break;
+                case "Apps":
+                    if (_initializedTabs.Add("Apps")) AppsVm.Load();
+                    break;
+                case "Audio":
+                    if (_initializedTabs.Add("Audio"))
+                    {
+                        Aud.PropertyChanged += OnAudioPropertyChanged;
+                        _ = Aud.InitializeAsync();
+                    }
+                    break;
+                case "Sentinel":
+                    if (_initializedTabs.Add("Sentinel") &&
+                        AppStateService.Instance.NvidiaSentinel?.IsNvidiaAvailable == true)
+                        _ = Nv.InitializeAsync();
+                    break;
+                case "Hue":
+                    Hue.Start(DispatcherQueue);
+                    break;
+                case "Xbox":
+                    Xbox.Start(DispatcherQueue);
+                    break;
+                default:
+                    if (_initializedTabs.Add("Clients"))
+                    {
+                        Clients.LoadClients();
+                        var auth = AppStateService.Instance.BridgeAuth;
+                        if (auth != null)
+                        {
+                            _bridgeClientsHandler = () => DispatcherQueue.TryEnqueue(Clients.RefreshBridgeClients);
+                            auth.ClientsChanged += _bridgeClientsHandler;
+                        }
+                    }
+                    else
+                    {
+                        Clients.RefreshBridgeClients();
+                    }
+                    break;
+            }
+        }
+
+        private void StopTab(string? tab)
+        {
+            switch (tab)
+            {
+                case "Network": Net.StopSpeedRefresh(); break;
+                case "Hue":     Hue.Stop(); break;
+                case "Xbox":    Xbox.Stop(); break;
+            }
         }
 
         // ── Which page ───────────────────────────────────────────────────────────
@@ -94,7 +141,17 @@ namespace StreamTweak.Views
         /// <summary>Shows one page: Clients, Network, Apps, Audio or Sentinel.</summary>
         public void ShowTab(string tab)
         {
-            PageTitle.Text = tab switch
+            string normalized = tab is "Network" or "Apps" or "Audio" or "Sentinel" or "Hue" or "Xbox"
+                ? tab
+                : "Clients";
+            if (_activeTab != normalized)
+            {
+                StopTab(_activeTab);
+                _activeTab = normalized;
+                StartTab(normalized);
+            }
+
+            PageTitle.Text = normalized switch
             {
                 "Network"  => "Network",
                 "Apps"     => "Apps",
@@ -104,13 +161,13 @@ namespace StreamTweak.Views
                 "Xbox"     => "Xbox controllers",
                 _          => "Clients",
             };
-            PanelClients.Visibility = tab is not ("Network" or "Apps" or "Audio" or "Sentinel" or "Hue" or "Xbox") ? Visibility.Visible : Visibility.Collapsed;
-            PanelNet.Visibility     = tab == "Network"  ? Visibility.Visible : Visibility.Collapsed;
-            PanelApps.Visibility    = tab == "Apps"     ? Visibility.Visible : Visibility.Collapsed;
-            PanelAudio.Visibility   = tab == "Audio"    ? Visibility.Visible : Visibility.Collapsed;
-            PanelNv.Visibility      = tab == "Sentinel" ? Visibility.Visible : Visibility.Collapsed;
-            PanelHue.Visibility     = tab == "Hue"      ? Visibility.Visible : Visibility.Collapsed;
-            PanelXbox.Visibility    = tab == "Xbox"     ? Visibility.Visible : Visibility.Collapsed;
+            PanelClients.Visibility = normalized == "Clients"  ? Visibility.Visible : Visibility.Collapsed;
+            PanelNet.Visibility     = normalized == "Network"  ? Visibility.Visible : Visibility.Collapsed;
+            PanelApps.Visibility    = normalized == "Apps"     ? Visibility.Visible : Visibility.Collapsed;
+            PanelAudio.Visibility   = normalized == "Audio"    ? Visibility.Visible : Visibility.Collapsed;
+            PanelNv.Visibility      = normalized == "Sentinel" ? Visibility.Visible : Visibility.Collapsed;
+            PanelHue.Visibility     = normalized == "Hue"      ? Visibility.Visible : Visibility.Collapsed;
+            PanelXbox.Visibility    = normalized == "Xbox"     ? Visibility.Visible : Visibility.Collapsed;
         }
 
         // ── Xbox controllers (10.3.0) ────────────────────────────────────────────

@@ -36,6 +36,16 @@ namespace StreamTweak
 
         // ── NIC / streaming state ────────────────────────────────────────────
         private string _adapterName = "Ethernet";
+        internal string ActiveAdapterName
+        {
+            get
+            {
+                string? managed = _linkSpeed?.AdapterName;
+                if (!string.IsNullOrEmpty(managed)) return managed;
+                string configured = ConfigService.Get("NetworkAdapterName", "");
+                return !string.IsNullOrEmpty(configured) ? configured : _adapterName;
+            }
+        }
         private bool _isAutoSessionActive = false;     // session is being tracked
         private bool _sessionStartInProgress = false;
         private bool _bridgeRetrospectiveArmed = true; // one-shot for mid-session restart
@@ -477,8 +487,12 @@ namespace StreamTweak
 
         private (long mbps, bool connected) GetCurrentSpeed()
         {
-            var ni = NetworkInterface.GetAllNetworkInterfaces()
-                .FirstOrDefault(n => n.Name.Equals(_adapterName, StringComparison.OrdinalIgnoreCase));
+            string adapter = ActiveAdapterName;
+            var all = NetworkInterface.GetAllNetworkInterfaces();
+            var ni = all.FirstOrDefault(n => n.Name.Equals(adapter, StringComparison.OrdinalIgnoreCase))
+                  ?? all.FirstOrDefault(n => n.OperationalStatus == OperationalStatus.Up
+                                          && NetworkManager.GetPhysicalAdapterNames()
+                                             .Contains(n.Name, StringComparer.OrdinalIgnoreCase));
             return ni?.OperationalStatus == OperationalStatus.Up
                 ? (ni.Speed / 1_000_000, true)
                 : (0, false);
@@ -523,14 +537,13 @@ namespace StreamTweak
             });
         }
 
-        // Best-effort: close out any active session so it is not left dangling.
+        // Best-effort: tear down any active session so it is not left dangling and
+        // LinkSpeedManager.SessionActive is cleared before RestoreBeforeSuspendAsync.
         private void EndSessionForPowerAction(string reason)
         {
-            if (!_isAutoSessionActive) return;
-            FinalizeSessionTelemetry();
-            StopCheckpointTimer();
-            var games = _sessionProcessMonitor?.GetDetectedGames();
-            SessionLogger.EndSession(reason, games);
+            if (_isDebugModeActive || !_isAutoSessionActive) return;
+            _dolbyMonitor.OnStreamingStopped();
+            TearDownAutoSession(reason, relaunchApps: false);
         }
 
         // POWER <mode> [UPDATE] from an approved client (8.6.0). The bridge has already checked

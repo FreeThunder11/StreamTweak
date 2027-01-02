@@ -142,19 +142,29 @@ namespace StreamTweak
 
             if (procs.Length == 0)
             {
-                procs = System.Diagnostics.Process.GetProcesses()
-                    .Where(p =>
+                var matches = new List<System.Diagnostics.Process>();
+                foreach (var p in System.Diagnostics.Process.GetProcesses())
+                {
+                    bool keep = false;
+                    try
                     {
-                        try
-                        {
-                            return string.Equals(
+                        if (!SessionProcessMonitor.IsServiceSessionProcess(p) &&
+                            string.Equals(
                                 Path.GetFileName(p.MainModule?.FileName ?? string.Empty),
                                 exeName,
-                                StringComparison.OrdinalIgnoreCase);
+                                StringComparison.OrdinalIgnoreCase))
+                        {
+                            matches.Add(p);
+                            keep = true;
                         }
-                        catch { return false; }
-                    })
-                    .ToArray();
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (!keep) p.Dispose();
+                    }
+                }
+                procs = matches.ToArray();
             }
 
             if (procs.Length == 0) return false;

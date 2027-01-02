@@ -101,7 +101,7 @@ namespace StreamTweak
 
             // Windows caps a tray tooltip at 127 characters: a long adapter name gives way first.
             string streaming = _trayStreamingActive ? "Streaming: active" : "Streaming: inactive";
-            string adapter = _adapterName;
+            string adapter = ActiveAdapterName;
             int room = 127 - ("StreamTweak\n".Length + $": {speedText}\n".Length + streaming.Length + pads.Length);
             if (adapter.Length > room) adapter = room > 1 ? adapter[..(room - 1)] + "…" : "";
             string tip = $"StreamTweak\n{adapter}: {speedText}\n{streaming}{pads}";

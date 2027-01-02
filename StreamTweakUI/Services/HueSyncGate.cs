@@ -138,7 +138,8 @@ namespace StreamTweak.Services
             {
                 try
                 {
-                    using var root = RegistryKey.OpenBaseKey(hive, view).OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall");
+                    using var baseKey = RegistryKey.OpenBaseKey(hive, view);
+                    using var root = baseKey.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall");
                     if (root == null) continue;
                     foreach (string name in root.GetSubKeyNames())
                     {

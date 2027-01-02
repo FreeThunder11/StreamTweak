@@ -529,8 +529,9 @@ namespace StreamTweak
                     string gamesDir = Path.Combine(drive.RootDirectory.FullName, relativePath).TrimEnd('\\');
                     if (!Directory.Exists(gamesDir)) continue;
 
+                    var pkgNames = BuildXboxPackageNames();
                     found = Directory.GetDirectories(gamesDir)
-                        .Select(TryReadXboxGame)
+                        .Select(dir => TryReadXboxGame(dir, pkgNames))
                         .Where(g => g != null)
                         .Select(g => g!)
                         .ToArray();
@@ -542,13 +543,10 @@ namespace StreamTweak
             }
         }
 
-        // Lazily-built lookup: PackageFamilyName → DisplayName from PackageManager
-        private static Dictionary<string, string>? _xboxPackageNames;
-
-        private static Dictionary<string, string> GetXboxPackageNames()
+        // Fresh per ScanXbox() call so newly installed Xbox/Game Pass games resolve immediately.
+        private static Dictionary<string, string> BuildXboxPackageNames()
         {
-            if (_xboxPackageNames != null) return _xboxPackageNames;
-            _xboxPackageNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             try
             {
                 var pm = new Windows.Management.Deployment.PackageManager();
@@ -559,16 +557,16 @@ namespace StreamTweak
                         string? name = pkg.DisplayName;
                         string? familyName = pkg.Id?.FamilyName;
                         if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(familyName))
-                            _xboxPackageNames.TryAdd(familyName, name);
+                            map.TryAdd(familyName, name);
                     }
                     catch { }
                 }
             }
             catch { }
-            return _xboxPackageNames;
+            return map;
         }
 
-        private static DiscoveredGame? TryReadXboxGame(string gameDir)
+        private static DiscoveredGame? TryReadXboxGame(string gameDir, Dictionary<string, string> pkgNames)
         {
             try
             {
@@ -634,7 +632,6 @@ namespace StreamTweak
                 // Build PackageFamilyName from packageName: need publisher hash suffix.
                 // We look up by matching package names that START with the Identity.Name.
                 string? displayName = null;
-                var pkgNames = GetXboxPackageNames();
                 foreach (var kvp in pkgNames)
                 {
                     // PackageFamilyName format: "PackageName_publisherHash"
