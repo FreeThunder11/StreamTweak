@@ -61,6 +61,8 @@ public sealed class DetectionAndFirewallTests
         Assert.False(BridgeFirewallRuleMatcher.IsInboundTcpBridgeAllowed(true, 1, 1, 17, "47998", null, exe));
         // Rule scoped to another executable must NOT match.
         Assert.False(BridgeFirewallRuleMatcher.IsInboundTcpBridgeAllowed(true, 1, 1, 6, "47998", @"C:\Other\app.exe", exe));
+        // Rule scoped to a same-named executable in another folder must NOT match.
+        Assert.False(BridgeFirewallRuleMatcher.IsInboundTcpBridgeAllowed(true, 1, 1, 6, "47998", @"D:\Other\StreamTweakUI.exe", exe));
         // Exact TCP port with wildcard app matches.
         Assert.True(BridgeFirewallRuleMatcher.IsInboundTcpBridgeAllowed(true, 1, 1, 6, "47998", "*", exe));
         // Port range covering 47998 with ANY protocol matches.

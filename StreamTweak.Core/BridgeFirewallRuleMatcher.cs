@@ -8,7 +8,7 @@ namespace StreamTweak
     /// Evaluates whether a Windows Firewall rule permits inbound TCP traffic to the
     /// StreamTweak bridge port (default 47998).
     /// </summary>
-    internal static class BridgeFirewallRuleMatcher
+    public static class BridgeFirewallRuleMatcher
     {
         private const int NetFwRuleDirIn = 1;
         private const int NetFwActionAllow = 1;
@@ -43,9 +43,20 @@ namespace StreamTweak
                 return true;
 
             string expanded = Environment.ExpandEnvironmentVariables(applicationName.Trim());
-            if (!string.IsNullOrWhiteSpace(currentExePath) &&
-                string.Equals(expanded, currentExePath, StringComparison.OrdinalIgnoreCase))
-                return true;
+            if (!string.IsNullOrWhiteSpace(currentExePath))
+            {
+                try
+                {
+                    return string.Equals(
+                        Path.GetFullPath(expanded),
+                        Path.GetFullPath(currentExePath),
+                        StringComparison.OrdinalIgnoreCase);
+                }
+                catch
+                {
+                    return string.Equals(expanded, currentExePath, StringComparison.OrdinalIgnoreCase);
+                }
+            }
 
             return string.Equals(Path.GetFileName(expanded), "StreamTweakUI.exe", StringComparison.OrdinalIgnoreCase)
                 && expanded.EndsWith(@"\StreamTweakUI.exe", StringComparison.OrdinalIgnoreCase);

@@ -8,14 +8,20 @@ public sealed class GameLibraryDuplicateTests
     [Fact]
     public void IndexByName_PrefersExistingCover_AndNeverThrowsOnDuplicates()
     {
-        string tempCover = Path.Combine(Path.GetTempPath(), $"st-cover-{Guid.NewGuid():N}.png");
+        string coversDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "StreamTweak", "covers");
+        bool dirExisted = Directory.Exists(coversDir);
+        string fileName = $"custom_st_test_{Guid.NewGuid():N}.png";
+        string tempCover = Path.Combine(coversDir, fileName);
+        Directory.CreateDirectory(coversDir);
         File.WriteAllBytes(tempCover, new byte[] { 1, 2, 3 });
         try
         {
             var games = new[]
             {
-                new GameLibraryEntry { Name = "Hades", Store = "Xbox", Enabled = true, CoverImagePath = null },
-                new GameLibraryEntry { Name = "hades", Store = "Steam", Enabled = false, CoverImagePath = tempCover },
+                new GameLibraryEntry { Name = "Hades", Store = "Xbox", Enabled = true, CustomCover = null },
+                new GameLibraryEntry { Name = "hades", Store = "Steam", Enabled = false, CustomCover = fileName },
                 new GameLibraryEntry { Name = "   ", Store = "Manual", Enabled = true },
             };
 
@@ -30,7 +36,8 @@ public sealed class GameLibraryDuplicateTests
         }
         finally
         {
-            File.Delete(tempCover);
+            try { File.Delete(tempCover); } catch { }
+            try { if (!dirExisted && Directory.Exists(coversDir) && !Directory.EnumerateFileSystemEntries(coversDir).Any()) Directory.Delete(coversDir); } catch { }
         }
     }
 
@@ -49,7 +56,7 @@ public sealed class GameLibraryDuplicateTests
 
         string json = state.ToAppStoresJson();
         using var doc = JsonDocument.Parse(json);
-        Assert.Equal(1, doc.RootElement.EnumerateObject().Count());
+        Assert.Single(doc.RootElement.EnumerateObject());
         Assert.Equal("Epic", doc.RootElement.GetProperty("Control").GetString());
     }
 }

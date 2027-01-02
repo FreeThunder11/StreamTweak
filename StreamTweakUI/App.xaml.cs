@@ -489,10 +489,13 @@ namespace StreamTweak
         {
             string adapter = ActiveAdapterName;
             var all = NetworkInterface.GetAllNetworkInterfaces();
-            var ni = all.FirstOrDefault(n => n.Name.Equals(adapter, StringComparison.OrdinalIgnoreCase))
-                  ?? all.FirstOrDefault(n => n.OperationalStatus == OperationalStatus.Up
-                                          && NetworkManager.GetPhysicalAdapterNames()
-                                             .Contains(n.Name, StringComparer.OrdinalIgnoreCase));
+            var ni = all.FirstOrDefault(n => n.Name.Equals(adapter, StringComparison.OrdinalIgnoreCase));
+            if (ni == null || ni.OperationalStatus != OperationalStatus.Up)
+            {
+                var physical = NetworkManager.GetPhysicalAdapterNames();
+                ni = all.FirstOrDefault(n => n.OperationalStatus == OperationalStatus.Up
+                                          && physical.Contains(n.Name, StringComparer.OrdinalIgnoreCase));
+            }
             return ni?.OperationalStatus == OperationalStatus.Up
                 ? (ni.Speed / 1_000_000, true)
                 : (0, false);

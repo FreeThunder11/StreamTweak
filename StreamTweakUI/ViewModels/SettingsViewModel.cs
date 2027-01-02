@@ -15,6 +15,13 @@ namespace StreamTweak.ViewModels
             // Re-fire INotifyPropertyChanged on the InfoBar-bound properties whenever
             // AppStateService publishes a new GitHub-release poll result.
             _dq = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+            Subscribe();
+        }
+
+        private void Subscribe()
+        {
+            if (_updateHandler != null) return;
+            _dq ??= Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
             _updateHandler = (_, _) =>
             {
                 void Raise()
@@ -418,10 +425,15 @@ namespace StreamTweak.ViewModels
         // ── Public API ────────────────────────────────────────────────────────
 
         /// <summary>Loads paired bridge clients without hitting GitHub (used by Setup › Clients).</summary>
-        public void LoadClients() => RefreshBridgeClients();
+        public void LoadClients()
+        {
+            Subscribe();
+            RefreshBridgeClients();
+        }
 
         public void Load()
         {
+            Subscribe();
             RefreshDataSummaries();
 
             // Restore debug-mode toggle state (survives tab navigation)

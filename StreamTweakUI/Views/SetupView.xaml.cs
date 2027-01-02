@@ -55,22 +55,19 @@ namespace StreamTweak.Views
             StopTab(_activeTab);
             _activeTab = null;
 
-            if (_initializedTabs.Remove("Clients"))
-            {
-                var auth = AppStateService.Instance.BridgeAuth;
-                if (auth != null && _bridgeClientsHandler != null)
-                    auth.ClientsChanged -= _bridgeClientsHandler;
-                _bridgeClientsHandler = null;
-                Clients.Unsubscribe();
-            }
-            if (_initializedTabs.Remove("Network")) Net.Unsubscribe();
-            if (_initializedTabs.Remove("Audio"))
-            {
-                Aud.PropertyChanged -= OnAudioPropertyChanged;
-                Aud.Unsubscribe();
-            }
-            if (_initializedTabs.Remove("Sentinel")) Nv.Cleanup();
-            if (_initializedTabs.Remove("Apps")) AppsVm.Unsubscribe();
+            var auth = AppStateService.Instance.BridgeAuth;
+            if (auth != null && _bridgeClientsHandler != null)
+                auth.ClientsChanged -= _bridgeClientsHandler;
+            _bridgeClientsHandler = null;
+
+            // Clients, Net, Aud and Nv subscribe to singletons in their constructors,
+            // so always unsubscribe them on navigation away even if their tab was never opened.
+            Clients.Unsubscribe();
+            Net.Unsubscribe();
+            Aud.PropertyChanged -= OnAudioPropertyChanged;
+            Aud.Unsubscribe();
+            Nv.Cleanup();
+            AppsVm.Unsubscribe();
             _initializedTabs.Clear();
         }
 

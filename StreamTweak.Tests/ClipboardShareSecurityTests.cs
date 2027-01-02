@@ -5,7 +5,7 @@ namespace StreamTweak.Tests;
 public sealed class ClipboardShareSecurityTests
 {
     [Fact]
-    public void CloneKeyFor_IsIsolatedFromRotationAndEndZeroing()
+    public async Task CloneKeyFor_IsIsolatedFromRotationAndEndZeroing()
     {
         bool prev = ClipboardShare.Enabled;
         ClipboardShare.Enabled = true;
@@ -26,7 +26,7 @@ public sealed class ClipboardShareSecurityTests
             Assert.Equal(original, inFlight);
 
             // Ending the session zeros the current key; inFlight must still stay untouched.
-            Assert.Equal("OK", share.HandleEndAsync("client-1").GetAwaiter().GetResult());
+            Assert.Equal("OK", await share.HandleEndAsync("client-1"));
             Assert.Equal(original, inFlight);
             Assert.Null(share.CloneKeyFor("client-1"));
         }

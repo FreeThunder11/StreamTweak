@@ -4,6 +4,7 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json;
 using Microsoft.Management.Infrastructure;
+using StreamTweak;
 
 namespace StreamTweakService;
 
