@@ -72,5 +72,37 @@ public sealed class DetectionAndFirewallTests
         Assert.False(BridgeFirewallRuleMatcher.IsInboundTcpBridgeAllowed(true, 1, 0, 6, "47998", exe, exe));
         // Range not covering 47998 must NOT match.
         Assert.False(BridgeFirewallRuleMatcher.IsInboundTcpBridgeAllowed(true, 1, 1, 6, "48000-48010", exe, exe));
+        // Generic catch-all wildcard app + wildcard port must NOT match.
+        Assert.False(BridgeFirewallRuleMatcher.IsInboundTcpBridgeAllowed(true, 1, 1, 256, "*", "*", exe));
+        Assert.False(BridgeFirewallRuleMatcher.IsInboundTcpBridgeAllowed(true, 1, 1, 6, "", "", exe));
+        // Windows service rules must NOT match StreamTweakUI.exe.
+        Assert.False(BridgeFirewallRuleMatcher.IsInboundTcpBridgeAllowed(true, 1, 1, 6, "47998", null, exe, serviceName: "SharedAccess"));
+        // Wildcard port scoped strictly to StreamTweakUI.exe matches.
+        Assert.True(BridgeFirewallRuleMatcher.IsInboundTcpBridgeAllowed(true, 1, 1, 6, "*", exe, exe));
+    }
+
+    [Fact]
+    public void LogParser_RegistryAndServiceDiscoveryHelpers_HandleSubdirsAndForks()
+    {
+        Assert.Equal(
+            @"C:\Program Files\Sunshine\assets",
+            LogParser.ExtractDirectoryFromCommand("\"C:\\Program Files\\Sunshine\\assets\\sunshine.ico\",0"));
+
+        // Bare assets folder without server files is rejected; parent holding sunshine.exe is returned.
+        Assert.Null(LogParser.NormalizeCandidateInstallDir(
+            @"C:\Program Files\Sunshine\assets",
+            fileExists: _ => false,
+            dirExists: _ => false));
+        Assert.Equal(
+            @"C:\Program Files\Sunshine",
+            LogParser.NormalizeCandidateInstallDir(
+                @"C:\Program Files\Sunshine\assets",
+                fileExists: p => p.Equals(@"C:\Program Files\Sunshine\sunshine.exe", StringComparison.OrdinalIgnoreCase),
+                dirExists: _ => false));
+
+        Assert.Equal("Apollo", LogParser.InferAppNameFromService("ApolloService", "Apollo Service", @"C:\Program Files\Apollo"));
+        Assert.Equal("Sunshine", LogParser.InferAppNameFromService("SunshineService", "Sunshine Service", @"C:\Program Files\Sunshine"));
+        Assert.Equal("Vibepollo", LogParser.InferAppNameFromService("ApolloService", "Apollo Service", @"C:\Program Files\Vibepollo"));
+        Assert.Equal("Vibeshine", LogParser.InferAppNameFromService("SunshineService", "Vibeshine Service", @"C:\Program Files\Sunshine"));
     }
 }

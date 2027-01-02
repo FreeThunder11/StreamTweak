@@ -124,6 +124,22 @@ namespace StreamTweak
                 .Where(n => GetSupportedSpeedOptions(n).Count > 0)
                 .ToList();
 
+        /// <summary>
+        /// Returns the named network adapter, or — only when that name no longer exists in the
+        /// system (not when it is merely down/renegotiating) — the first active physical Ethernet
+        /// interface without querying WMI.
+        /// </summary>
+        public static NetworkInterface? FindWiredAdapter(string preferredName)
+        {
+            var all = NetworkInterface.GetAllNetworkInterfaces();
+            var match = all.FirstOrDefault(n => n.Name.Equals(preferredName, StringComparison.OrdinalIgnoreCase));
+            if (match != null) return match;
+
+            return all.FirstOrDefault(n => n.OperationalStatus == OperationalStatus.Up
+                                        && n.NetworkInterfaceType == NetworkInterfaceType.Ethernet
+                                        && !IsExcluded(n));
+        }
+
         private static bool IsExcluded(NetworkInterface a)
         {
             string desc = a.Description.ToLowerInvariant();

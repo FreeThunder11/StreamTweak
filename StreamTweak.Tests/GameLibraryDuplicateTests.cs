@@ -29,10 +29,6 @@ public sealed class GameLibraryDuplicateTests
             Assert.Single(index);
             Assert.Equal("Steam", index["Hades"].Store);
             Assert.Equal(tempCover, index["hades"].CoverImagePath);
-
-            var covers = GameLibraryState.ExistingCoversByName(games);
-            Assert.Single(covers);
-            Assert.Equal(tempCover, covers["Hades"]);
         }
         finally
         {

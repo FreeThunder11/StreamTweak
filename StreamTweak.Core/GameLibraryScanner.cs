@@ -503,6 +503,7 @@ namespace StreamTweak
 
         private static IEnumerable<DiscoveredGame> ScanXbox()
         {
+            Dictionary<string, string>? pkgNames = null;
             foreach (var drive in DriveInfo.GetDrives())
             {
                 if (drive.DriveType != DriveType.Fixed) continue;
@@ -529,7 +530,7 @@ namespace StreamTweak
                     string gamesDir = Path.Combine(drive.RootDirectory.FullName, relativePath).TrimEnd('\\');
                     if (!Directory.Exists(gamesDir)) continue;
 
-                    var pkgNames = BuildXboxPackageNames();
+                    pkgNames ??= BuildXboxPackageNames();
                     found = Directory.GetDirectories(gamesDir)
                         .Select(dir => TryReadXboxGame(dir, pkgNames))
                         .Where(g => g != null)

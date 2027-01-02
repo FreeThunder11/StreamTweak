@@ -92,6 +92,10 @@ namespace StreamTweak.Views
                         Aud.PropertyChanged += OnAudioPropertyChanged;
                         _ = Aud.InitializeAsync();
                     }
+                    else
+                    {
+                        Aud.StartPolling();
+                    }
                     break;
                 case "Sentinel":
                     if (_initializedTabs.Add("Sentinel") &&
@@ -128,6 +132,7 @@ namespace StreamTweak.Views
             switch (tab)
             {
                 case "Network": Net.StopSpeedRefresh(); break;
+                case "Audio":   Aud.StopPolling(); break;
                 case "Hue":     Hue.Stop(); break;
                 case "Xbox":    Xbox.Stop(); break;
             }

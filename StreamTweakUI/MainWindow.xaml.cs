@@ -671,14 +671,7 @@ namespace StreamTweak
             {
                 string adapterName = (Application.Current as App)?.ActiveAdapterName
                     ?? Services.ConfigService.Get("NetworkAdapterName", "Ethernet");
-                var all = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces();
-                var ni = all.FirstOrDefault(n => n.Name.Equals(adapterName, StringComparison.OrdinalIgnoreCase));
-                if (ni == null || ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up)
-                {
-                    var physical = NetworkManager.GetPhysicalAdapterNames();
-                    ni = all.FirstOrDefault(n => n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up
-                                              && physical.Contains(n.Name, StringComparer.OrdinalIgnoreCase));
-                }
+                var ni = NetworkManager.FindWiredAdapter(adapterName);
                 if (ni == null || ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up)
                     return (null, null);
                 long mbps = ni.Speed / 1_000_000;

@@ -680,7 +680,8 @@ namespace StreamTweak.ViewModels
                                         (int)rule.Protocol,
                                         (string?)rule.LocalPorts,
                                         (string?)rule.ApplicationName,
-                                        currentExe))
+                                        currentExe,
+                                        serviceName: (string?)rule.ServiceName))
                                     return _last = true;
                             }
                             finally

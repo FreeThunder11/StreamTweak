@@ -202,6 +202,12 @@ namespace StreamTweak
                 string? log = FindLogInInstallDir(installDir, appName);
                 if (log != null) return log;
             }
+
+            if (TryFindFromServices() is { } svc)
+            {
+                string? log = FindLogInInstallDir(svc.InstallDir, svc.AppName);
+                if (log != null) return log;
+            }
             return null;
         }
 
@@ -213,12 +219,8 @@ namespace StreamTweak
 
             if (!string.IsNullOrEmpty(dir)) return dir;
 
-            // Try Uninstall entries (InstallLocation, then DisplayIcon)
-            dir = FindInUninstallKeys(appName);
-            if (!string.IsNullOrEmpty(dir)) return dir;
-
-            // Try known Windows service ImagePath (e.g. ...\tools\sunshinesvc.exe)
-            return FindInstallDirFromServices(appName);
+            // Try Uninstall entries (InstallLocation, then validated DisplayIcon)
+            return FindInUninstallKeys(appName);
         }
 
         private static string? ReadRegistryInstallDir(string subKey)
@@ -278,8 +280,8 @@ namespace StreamTweak
                             }
 
                             string? displayIcon = subKey.GetValue("DisplayIcon") as string;
-                            string? iconDir = ExtractDirectoryFromCommand(displayIcon);
-                            if (!string.IsNullOrEmpty(iconDir) && Directory.Exists(iconDir))
+                            string? iconDir = NormalizeCandidateInstallDir(ExtractDirectoryFromCommand(displayIcon));
+                            if (!string.IsNullOrEmpty(iconDir))
                             {
                                 VerboseLog($"Uninstall DisplayIcon: found {appName} → {iconDir}");
                                 return iconDir;
@@ -293,36 +295,72 @@ namespace StreamTweak
             return null;
         }
 
-        private static string? FindInstallDirFromServices(string appName)
+        private static (string AppName, string InstallDir)? TryFindFromServices()
         {
-            string[] candidates = appName.Equals("Apollo", StringComparison.OrdinalIgnoreCase)
-                               || appName.Equals("Vibepollo", StringComparison.OrdinalIgnoreCase)
-                ? new[] { "ApolloService", $"{appName}Service" }
-                : new[] { "SunshineService", $"{appName}Service" };
-
-            foreach (string serviceName in candidates)
+            string[] services = { "VibepolloService", "VibeshineService", "ApolloService", "SunshineService" };
+            foreach (string serviceName in services)
             {
                 try
                 {
                     using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}");
                     string? imagePath = key?.GetValue("ImagePath") as string;
-                    string? dir = ExtractDirectoryFromCommand(imagePath);
-                    if (string.IsNullOrEmpty(dir)) continue;
+                    string? dir = NormalizeCandidateInstallDir(ExtractDirectoryFromCommand(imagePath));
+                    if (string.IsNullOrEmpty(dir) || !File.Exists(Path.Combine(dir, "sunshine.exe")))
+                        continue;
 
-                    // Service binary typically lives in <installDir>\tools\sunshinesvc.exe.
-                    string? parent = Path.GetFileName(dir.TrimEnd(Path.DirectorySeparatorChar))
-                        .Equals("tools", StringComparison.OrdinalIgnoreCase)
-                        ? Path.GetDirectoryName(dir.TrimEnd(Path.DirectorySeparatorChar))
-                        : dir;
-                    if (!string.IsNullOrEmpty(parent) && File.Exists(Path.Combine(parent, "sunshine.exe")))
-                        return parent;
+                    string? displayName = key?.GetValue("DisplayName") as string;
+                    return (InferAppNameFromService(serviceName, displayName, dir), dir);
                 }
                 catch { }
             }
             return null;
         }
 
-        private static string? ExtractDirectoryFromCommand(string? raw)
+        internal static string InferAppNameFromService(string serviceName, string? displayName, string installDir)
+        {
+            string folderName = Path.GetFileName(installDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            foreach (string known in KnownAppNames)
+                if (folderName.Equals(known, StringComparison.OrdinalIgnoreCase))
+                    return known;
+
+            if (!string.IsNullOrWhiteSpace(displayName))
+                foreach (string known in KnownAppNames)
+                    if (displayName.Contains(known, StringComparison.OrdinalIgnoreCase))
+                        return known;
+
+            return serviceName.StartsWith("Apollo", StringComparison.OrdinalIgnoreCase)
+                || serviceName.StartsWith("Vibepollo", StringComparison.OrdinalIgnoreCase)
+                ? "Apollo"
+                : "Sunshine";
+        }
+
+        internal static string? NormalizeCandidateInstallDir(
+            string? rawDir,
+            Func<string, bool>? fileExists = null,
+            Func<string, bool>? dirExists = null)
+        {
+            if (string.IsNullOrWhiteSpace(rawDir)) return null;
+            fileExists ??= File.Exists;
+            dirExists ??= Directory.Exists;
+
+            string trimmed = rawDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (fileExists(Path.Combine(trimmed, "sunshine.exe")) || dirExists(Path.Combine(trimmed, "config")))
+                return trimmed;
+
+            string leaf = Path.GetFileName(trimmed);
+            if (leaf.Equals("assets", StringComparison.OrdinalIgnoreCase)
+                || leaf.Equals("resources", StringComparison.OrdinalIgnoreCase)
+                || leaf.Equals("tools", StringComparison.OrdinalIgnoreCase))
+            {
+                string? parent = Path.GetDirectoryName(trimmed);
+                if (!string.IsNullOrEmpty(parent) &&
+                    (fileExists(Path.Combine(parent, "sunshine.exe")) || dirExists(Path.Combine(parent, "config"))))
+                    return parent;
+            }
+            return null;
+        }
+
+        internal static string? ExtractDirectoryFromCommand(string? raw)
         {
             if (string.IsNullOrWhiteSpace(raw)) return null;
             string s = raw.Trim();
@@ -708,6 +746,12 @@ namespace StreamTweak
                     var info = BuildStreamingAppInfo(appName, installDir);
                     if (info != null) return info;
                 }
+            }
+
+            if (TryFindFromServices() is { } svc)
+            {
+                var info = BuildStreamingAppInfo(svc.AppName, svc.InstallDir);
+                if (info != null) return info;
             }
 
             var searchRoots = new List<string>();

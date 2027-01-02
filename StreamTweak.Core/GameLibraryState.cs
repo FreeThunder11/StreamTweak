@@ -269,23 +269,6 @@ namespace StreamTweak
             return map;
         }
 
-        /// <summary>
-        /// Maps game name (case-insensitive) to a cover path that currently exists on disk.
-        /// Never throws on duplicate titles across stores.
-        /// </summary>
-        public static Dictionary<string, string> ExistingCoversByName(IEnumerable<GameLibraryEntry> games)
-        {
-            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var g in games)
-            {
-                if (string.IsNullOrWhiteSpace(g.Name) || string.IsNullOrEmpty(g.CoverImagePath)) continue;
-                if (map.ContainsKey(g.Name)) continue;
-                if (File.Exists(g.CoverImagePath))
-                    map[g.Name] = g.CoverImagePath;
-            }
-            return map;
-        }
-
         // ── APPSTORES payload ─────────────────────────────────────────────────
 
         /// <summary>

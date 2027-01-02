@@ -181,7 +181,7 @@ namespace StreamTweak
                 if (GamesDetected == null || GamesDetected.Count == 0)
                     return Array.Empty<GameCoverItem>();
 
-                var coverMap = GameLibraryState.ExistingCoversByName(GameLibraryState.Current.Games);
+                var gameMap = GameLibraryState.IndexByName(GameLibraryState.Current.Games);
 
                 return GamesDetected.Select(name =>
                 {
@@ -189,8 +189,8 @@ namespace StreamTweak
                         && File.Exists(snap))
                         return new GameCoverItem(name, snap);
 
-                    if (coverMap.TryGetValue(name, out var coverPath))
-                        return new GameCoverItem(name, coverPath);
+                    if (gameMap.TryGetValue(name, out var entry) && !string.IsNullOrEmpty(entry.CoverImagePath) && File.Exists(entry.CoverImagePath))
+                        return new GameCoverItem(name, entry.CoverImagePath);
 
                     // Neither: the same game's cover from another session, if one survives,
                     // then one brought back by CoverRecovery (10.0.4).

@@ -23,15 +23,22 @@ namespace StreamTweak
             string? localPorts,
             string? applicationName,
             string currentExePath,
-            int port = 47998)
+            int port = 47998,
+            string? serviceName = null)
         {
             if (!enabled || direction != NetFwRuleDirIn || action != NetFwActionAllow)
                 return false;
             if (protocol != NetFwProtocolTcp && protocol != NetFwProtocolAny)
                 return false;
+            if (!string.IsNullOrWhiteSpace(serviceName))
+                return false;
 
-            bool appMatches = ApplicationMatches(applicationName, currentExePath);
-            if (!appMatches)
+            bool wildcardApp = string.IsNullOrWhiteSpace(applicationName) || applicationName.Trim() == "*";
+            bool wildcardPort = string.IsNullOrWhiteSpace(localPorts) || localPorts.Trim() == "*";
+            if (wildcardApp && wildcardPort)
+                return false;
+
+            if (!ApplicationMatches(applicationName, currentExePath))
                 return false;
 
             return PortListCovers(localPorts, port);

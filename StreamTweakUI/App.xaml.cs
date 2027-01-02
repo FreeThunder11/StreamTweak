@@ -35,15 +35,12 @@ namespace StreamTweak
         private const string EventName = "StreamTweak_Activate_v6";
 
         // ── NIC / streaming state ────────────────────────────────────────────
-        private string _adapterName = "Ethernet";
         internal string ActiveAdapterName
         {
             get
             {
                 string? managed = _linkSpeed?.AdapterName;
-                if (!string.IsNullOrEmpty(managed)) return managed;
-                string configured = ConfigService.Get("NetworkAdapterName", "");
-                return !string.IsNullOrEmpty(configured) ? configured : _adapterName;
+                return !string.IsNullOrEmpty(managed) ? managed : ConfigService.Get("NetworkAdapterName", "Ethernet");
             }
         }
         private bool _isAutoSessionActive = false;     // session is being tracked
@@ -231,7 +228,7 @@ namespace StreamTweak
                 _dispatcher.TryEnqueue(() => MainWindow?.ShowBridgeApproval(client));
 
             _bridge.Start();
-            _bridge.StatusProvider     = () => { var (mbps, ok) = GetCurrentSpeed(); return ok ? mbps.ToString() : "UNKNOWN"; };
+            _bridge.StatusProvider     = () => { var (_, mbps, ok) = GetCurrentSpeed(); return ok ? mbps.ToString() : "UNKNOWN"; };
             _bridge.StatsProvider      = () =>
             {
                 string json = _metricsCollector.GetLatestSample().ToJson();
@@ -433,7 +430,6 @@ namespace StreamTweak
 
         private void LoadConfig()
         {
-            _adapterName            = ConfigService.Get("NetworkAdapterName", "Ethernet");
             _isAudioMonitorEnabled  = ConfigService.GetBool("AudioMonitorEnabled", false);
             _audioOutputDevice      = ConfigService.Get("AudioOutputDevice", "Steam Streaming Speakers");
             string fmt              = ConfigService.Get("AudioSpatialFormat", "DolbyAtmos");
@@ -485,20 +481,14 @@ namespace StreamTweak
 
         // ── NIC helpers ──────────────────────────────────────────────────────
 
-        private (long mbps, bool connected) GetCurrentSpeed()
+        private (string adapter, long mbps, bool connected) GetCurrentSpeed()
         {
-            string adapter = ActiveAdapterName;
-            var all = NetworkInterface.GetAllNetworkInterfaces();
-            var ni = all.FirstOrDefault(n => n.Name.Equals(adapter, StringComparison.OrdinalIgnoreCase));
-            if (ni == null || ni.OperationalStatus != OperationalStatus.Up)
-            {
-                var physical = NetworkManager.GetPhysicalAdapterNames();
-                ni = all.FirstOrDefault(n => n.OperationalStatus == OperationalStatus.Up
-                                          && physical.Contains(n.Name, StringComparer.OrdinalIgnoreCase));
-            }
+            string preferred = ActiveAdapterName;
+            var ni = NetworkManager.FindWiredAdapter(preferred);
+            string resolved = ni?.Name ?? preferred;
             return ni?.OperationalStatus == OperationalStatus.Up
-                ? (ni.Speed / 1_000_000, true)
-                : (0, false);
+                ? (resolved, ni.Speed / 1_000_000, true)
+                : (resolved, 0, false);
         }
 
         // ── TCP Bridge handlers ───────────────────────────────────────────────
